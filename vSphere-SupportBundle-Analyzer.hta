@@ -508,7 +508,7 @@
    MISMATCH, so a cached snapshot written by the previous build is reused verbatim - and one missing
    the new field then silently disables whatever reads it. 1.17.15 added hostMoRef / managedMorefs;
    1.17.16 adds vcServerIp / mgmtIp, which scope the MoRef join to the right vCenter. */
-var APP_VERSION = "1.17.28";
+var APP_VERSION = "1.17.29";
 var APP_NAME    = "vSphere";
 var SELF_HTA    = "vSphere-SupportBundle-Analyzer.hta";
 var SELF_REPO   = "bpmorris22/vSphere-SupportBundle-Analyzer";
@@ -843,7 +843,26 @@ function ipOfHost(h){ h=normIp(h); return (isIpV4(h)||isIpV6(h)) ? h : ""; }
 /* sshd auth lines, built from IP_TOKEN so v4/v6/mapped/bracketed all match the SAME way in both the
    auth.log and the wtmp-corroboration passes (they had two separate copies of each pattern). */
 var RE_SSH_OK =new RegExp("Accepted\\s+\\S+\\s+for\\s+(\\S+)\\s+from\\s+"+IP_TOKEN);
-var RE_SSH_BAD=new RegExp("Failed\\s+password\\s+for\\s+(?:invalid user\\s+)?(\\S+)\\s+from\\s+"+IP_TOKEN);
+/* v1.17.29: ESXi's sshd authenticates through PAM / keyboard-interactive, so a guessed password there is
+   logged as "error: PAM: Authentication failure for root from <ip>" and "Failed keyboard-interactive/pam for
+   root from <ip>" - never as "Failed password". Only that last wording was matched, so an SSH brute force on
+   an ESXi host produced ZERO failed logons and a "clear" indicator. "Failed none" / "Failed publickey" stay
+   out: every client sends those while negotiating, before any password is tried. */
+var RE_SSH_BAD=new RegExp("Failed\\s+(password|keyboard-interactive(?:/pam)?)\\s+for\\s+(?:(?:invalid|illegal) user\\s+)?(\\S+)\\s+from\\s+"+IP_TOKEN);
+var RE_SSH_PAM=new RegExp("PAM:\\s+Authentication\\s+failure\\s+for\\s+(?:(?:invalid|illegal) user\\s+)?(\\S+)\\s+from\\s+"+IP_TOKEN);
+/* one sshd line -> {ok, user, ip} or null. `st` is per-log scratch: sshd can write BOTH the PAM line and the
+   "Failed keyboard-interactive" line for one attempt, so the second is matched against the first by
+   process, user and address and the attempt is counted once. */
+function sshAuthOf(ln, ep, st){
+  var m=ln.match(RE_SSH_OK); if(m) return {ok:true, user:m[1], ip:normIp(m[2])};
+  var pid=(ln.match(/sshd(?:-session)?\[(\d+)\]/)||[])[1]||"", k;
+  m=ln.match(RE_SSH_PAM);
+  if(m){ k="#"+pid+"|"+m[1]+"|"+normIp(m[2]); if(!st[k]) st[k]=[]; st[k].push(ep); return {ok:false, user:m[1], ip:normIp(m[2])}; }
+  m=ln.match(RE_SSH_BAD); if(!m) return null;
+  if(m[1]!=="password"){ k="#"+pid+"|"+m[2]+"|"+normIp(m[3]);
+    while(st[k] && st[k].length){ if(Math.abs(ep-st[k].shift())<=5) return null; } }   // already counted from its PAM line
+  return {ok:false, user:m[2], ip:normIp(m[3])};
+}
 
 /* v1.17.17 (VS-012): this was CALLED at startup to raise the network-path warning banner and was
    never defined anywhere - a ReferenceError swallowed by the surrounding empty catch, so the banner
@@ -1102,6 +1121,7 @@ function lockRecord(){ return JSON.stringify({pid:selfPidWmi()||0, token:LOCK_TO
    skipped and disclosed, and release leaves the other owner's lock alone. */
 function acquireOutputLock(outdir){
   try{
+    if(LOCK_HELD) releaseOutputLock();   // v1.17.29: a lock this instance still holds from an abandoned run is given back, not orphaned
     ensureDir(outdir);
     var dir=lockPath(outdir), now=(new Date()).getTime();
     LOCK_LOST=false; LOCK_TOKEN=uid();
@@ -1312,6 +1332,11 @@ function ensureZstd(){
 
 /* ---------- target hostname + _Processed convention (family) ---------- */
 var HOST_TOUCHED=false, OUT_TOUCHED=false;
+/* v1.17.29: a typed (or roster-drilled) host name belongs to ONE bundle. HOST_TOUCHED used to latch for the
+   whole session, so after drilling into host A, browsing to host B's bundle kept A's name and filed B's
+   evidence under _Processed\\A. HOST_FOR is the path the name was last used with: a different path makes the
+   guess live again, and if nothing can be guessed the box is emptied so requireHost() asks. */
+var HOST_FOR="";
 function sanitHost(s){ return String(s).replace(/[^A-Za-z0-9._\-]/g,"-").replace(/^[\-.]+|[\-.]+$/g,""); }
 /* ESXi: esx-<something>-<host>-<date>--<time>-<num>  |  VCSA: <host>-vcsa-... or vc-<host>-<date>...
    Bundle folder / archive name carries the host - peel the timestamp tail. */
@@ -1343,7 +1368,16 @@ function defaultOutDir(){
   return base+"\\_Processed\\"+h+"\\"+APP_NAME;
 }
 function syncOutDir(){ if(OUT_TOUCHED) return; var d=defaultOutDir(); if(d) $("outDir").value=d; }
-function hostGuessFrom(p){ if(!HOST_TOUCHED || !trimStr($("hostName").value)){ var g=guessHost(p); if(g) $("hostName").value=sanitHost(g); } syncOutDir(); }
+function hostGuessFrom(p){ p=trimStr(p);
+  if(HOST_TOUCHED && HOST_FOR && lc(HOST_FOR)!==lc(p)){ HOST_TOUCHED=false; HOST_FOR=""; }
+  if(!HOST_TOUCHED || !trimStr($("hostName").value)) $("hostName").value=sanitHost(guessHost(p)||"");
+  if(!trimStr($("hostName").value) && !OUT_TOUCHED) $("outDir").value="";   // never leave the previous host's folder behind
+  syncOutDir(); }
+/* the Bundle box was edited or pasted into: same treatment as Browse, once the text names something real */
+var PATH_SEEN="";
+function pathEdited(){ updateActionBtns(); if(BUSY) return;
+  try{ var p=trimStr($("inPath").value); if(!p || lc(p)===lc(PATH_SEEN) || !(fileExists(p)||folderExists(p))) return;
+    PATH_SEEN=p; hostGuessFrom(p); }catch(e){} }
 function requireHost(){
   var h=sanitHost($("hostName").value);
   if(!h){ setStatus("Target hostname is required - it names the output folder _Processed\\<host>\\"+APP_NAME+". Type the host this bundle came from, then Analyze again.","err");
@@ -1572,6 +1606,7 @@ function analyze(){
   var inp=trimStr($("inPath").value);
   if(!inp){ setStatus("Point at a bundle archive (.tgz/.tar) or an already-extracted folder.","err"); return; }
   if(!requireHost()) return;
+  HOST_FOR=inp; PATH_SEEN=inp;            // the host name in the box now belongs to THIS bundle
   var outdir=trimStr($("outDir").value); if(!outdir){ syncOutDir(); outdir=trimStr($("outDir").value); }
   LASTOUTDIR=outdir; EXDIR=outdir+"\\_extracted"; NODEDIR=outdir+"\\_nodecfg"; ensureDir(outdir);
   resetHostGlobals();                     // ONE reset list, shared with fleet mode - see its comment
@@ -1601,11 +1636,14 @@ function analyze(){
       appendLog("Using nested archive found in folder: "+innerA);
       if(!bindSourceCache(outdir, innerA, "toc")){ procStop(false); return; }
       setStatus("Reading bundle index…","muted"); window.setTimeout(function(){ readToc(innerA, inp); }, 40); return; }
-    setStatus("That folder is neither an extracted bundle (no README) nor does it contain a bundle archive.","err"); return;
+    /* v1.17.29: every early exit from here to readToc() ends in procStop(). Seven of them used to return with
+       the output lock still held and the scan timer still counting, so ONE mistyped path locked that host's
+       folder against every other instance until this window was closed. */
+    procStop(false); setStatus("That folder is neither an extracted bundle (no README) nor does it contain a bundle archive.","err"); return;
   }
-  if(!fileExists(inp)){ setStatus("Not found: "+inp,"err"); return; }
-  if(!isArchive(inp)){ setStatus("Unrecognized input - expected a .tgz / .tar / .zip archive or an extracted folder.","err"); return; }
-  if(!TAR){ setStatus("tar.exe not found (needs Windows 10 1803+).","err"); return; }
+  if(!fileExists(inp)){ procStop(false); setStatus("Not found: "+inp,"err"); return; }
+  if(!isArchive(inp)){ procStop(false); setStatus("Unrecognized input - expected a .tgz / .tar / .zip archive or an extracted folder.","err"); return; }
+  if(!TAR){ procStop(false); setStatus("tar.exe not found (needs Windows 10 1803+).","err"); return; }
   /* previously-unwrapped outer wrapper? Skip the (slow) outer re-index and go straight to the nested
      bundle - inner.json binds the extracted inner archive to the outer's identity. */
   var wi=loadInnerManifest(inp);
@@ -1615,11 +1653,11 @@ function analyze(){
     setStatus("Reading bundle index…","muted"); window.setTimeout(function(){ readToc(wi, inp); }, 40); return; }
   if(!bindSourceCache(outdir, inp, "toc")){ procStop(false); return; }
   var fmt=sniffContainer(inp);
-  if(fmt==="iso9660"){ var lbl=isoVolumeLabel(inp);
+  if(fmt==="iso9660"){ var lbl=isoVolumeLabel(inp); procStop(false);
     appendLog("Magic-byte sniff: ISO 9660 CD-ROM image"+(lbl?(" (volume label '"+lbl+"')"):"")+" - NOT a vm-support/vc-support bundle.");
     setStatus("This file is an ISO 9660 disc image"+(/rasr/i.test(lbl)?" (Dell VxRail RASR recovery ISO)":"")+", not a vSphere support bundle - despite the ."+((inp.match(/\.([^.\\/]+)$/)||[])[1]||"tgz")+" name. A vm-support/vc-support bundle is a gzip/tar of a hostname-rooted tree (README + var/ + commands/). Point the tool at the actual support bundle.","err");
     return; }
-  if(fmt==="empty"){ appendLog("Magic-byte sniff: leading bytes are all zero - file is empty, sparse, or truncated (no archive header).");
+  if(fmt==="empty"){ procStop(false); appendLog("Magic-byte sniff: leading bytes are all zero - file is empty, sparse, or truncated (no archive header).");
     setStatus("This file has no archive header (leading bytes all zero) - likely empty, still-copying, or a truncated download. Re-copy the bundle and retry.","err"); return; }
   MODE="toc"; ARCHIVE=inp; window.setTimeout(function(){ readToc(inp, inp); }, 40);
 }
@@ -1660,6 +1698,7 @@ function tryTocCache(archive){
     return head.substring(nl+1);
   }catch(e){ appendLog("TOC cache read failed ("+e.message+") - re-indexing."); return null; }
 }
+var INDEXING=false;   // an async tar index is running: a UI error must not end that run (see window.onerror)
 function readToc(archive, input){
   BUSY=true; $("procBtn").disabled=true;
   var rid=RUNID;   // stale-run guard: results landing after another Analyze started are discarded
@@ -1669,19 +1708,19 @@ function readToc(archive, input){
   appendLog("Indexing bundle (bsdtar -tvf) - this reads the whole archive once and is cached.\n  "+archive);
   setStatus("Indexing bundle… a console window shows progress.","muted");
   var lines=[ '"'+batEsc(TAR)+'" -tvf "'+batEsc(archive)+'" > "'+batEsc(raw)+'" 2>"__LOG__"', 'echo TAR_EXIT:%errorlevel% >> "__LOG__"' ];
-  var ctx=runBatAsync(lines, true);
+  var ctx=runBatAsync(lines, true); INDEXING=true;
   ctx.onTick=function(s){ if(rid===RUNID) setStatus("Indexing bundle… "+s+"s","muted"); };
   ctx.onTimeout=function(){
     var k=killBatTree(ctx);
     try{ fso.DeleteFile(raw); }catch(eR){}
     if(rid!==RUNID) return;
-    BUSY=false; $("procBtn").disabled=false;
+    INDEXING=false; BUSY=false; $("procBtn").disabled=false; procStop(false);
     setStatus("Indexing gave up after 40 min - the tar process was terminated ("+k+" process(es)). The archive may be damaged or on very slow storage.","err"); };
   ctx.onDone=function(log){
     if(rid!==RUNID){ appendLog("Stale index result from a previous run discarded."); try{ fso.DeleteFile(raw); }catch(eS){} return; }
-    BUSY=false; $("procBtn").disabled=false;
+    INDEXING=false; BUSY=false; $("procBtn").disabled=false;
     appendLog("--- index ---\n"+trunc(log,1500));
-    try{ if(!fso.FileExists(raw)){ setStatus("Indexing produced no output - see log.","err"); return; }
+    try{ if(!fso.FileExists(raw)){ procStop(false); setStatus("Indexing produced no output - see log.","err"); return; }
       var txt=readUtf8(raw); try{ fso.DeleteFile(raw); }catch(e0){}
       parseTocRaw(txt);
       if(!TOC.length){
@@ -1690,14 +1729,14 @@ function readToc(archive, input){
         if(/Unrecognized archive format/i.test(log)) why=" bsdtar could not recognize the format (not a gzip/tar/zip). Check it is the real support bundle, not an ISO / installer / recovery image.";
         else if(/Truncated input file|unexpected end of file|premature/i.test(log)) why=" bsdtar hit a truncated/short file - the bundle looks like an incomplete or still-copying download; re-copy it.";
         else if(/CD001|ISO 9660|isolinux|RASRISO/i.test(log)) why=" the archive listing looks like an ISO disc image, not a vm-support/vc-support tree.";
-        setStatus("The archive index is empty - is this a support bundle?"+(why||" See log for the bsdtar error."),"err"); return; }
+        procStop(false); setStatus("The archive index is empty - is this a support bundle?"+(why||" See log for the bsdtar error."),"err"); return; }
       /* v1.17.17 (VS-003): the listing is non-empty, but was it COMPLETE? A truncated archive lists
          what it can and exits non-zero. Members past the truncation point are absent from the index,
          so every "artifact not present" verdict below is unsound - disclose it and never cache it. */
       TOC_PARTIAL=tarIncompleteWhy(tarExitOf(log), log);
       if(TOC_PARTIAL) tocPartialReport(nf(TOC.length));
       cacheToc(archive); finishToc(input);
-    }catch(e){ setStatus("Index parse failed: "+e.message,"err"); }
+    }catch(e){ procStop(false); setStatus("Index parse failed: "+e.message,"err"); }
   };
   window.setTimeout(function(){ pollDone(ctx); }, 1000);
 }
@@ -1882,19 +1921,20 @@ function wrapCheck(outer, input){
   // prefer the members named like real bundles; only auto-pick when that leaves exactly one
   var pref=[]; for(i=0;i<cands.length;i++){ if(/^(esx-|vc-)/i.test(baseName(cands[i]))) pref.push(cands[i]); }
   var pick = (pref.length===1) ? pref[0] : (cands.length===1 ? cands[0] : "");
-  if(!pick){
+  /* v1.17.29: a true return with no readToc() behind it is the END of the run - procStop() releases the lock */
+  if(!pick){ procStop(false);
     setStatus("This archive is an outer wrapper holding "+cands.length+" nested archives - ambiguous, refusing to guess. Extract it manually and point the tool at the correct nested bundle. Candidates are in the log.","err");
     appendLog("Wrapper candidates:\n  "+cands.join("\n  ")); return true; }
-  if(WRAPD>=1){ setStatus("Nested wrapper beyond one level ("+pick+") - refusing to recurse further. Extract manually.","err"); return true; }
+  if(WRAPD>=1){ procStop(false); setStatus("Nested wrapper beyond one level ("+pick+") - refusing to recurse further. Extract manually.","err"); return true; }
   WRAPD++;
   appendLog("Outer wrapper detected - no bundle-root markers in the index; extracting nested bundle:\n  "+pick);
   setStatus("Outer wrapper: extracting nested bundle "+baseName(pick)+"… (console shows progress)","muted");
   var dst=LASTOUTDIR+"\\_inner"; ensureDir(dst);
-  runBat(['"'+batEsc(TAR)+'" -xf "'+batEsc(outer)+'" -C "'+batEsc(dst)+'" "'+batEsc(pick)+'" > "__LOG__" 2>&1'], true);
+  runBat(['"'+batEsc(TAR)+'" -xf "'+batEsc(outer)+'" -C "'+batEsc(dst)+'" "'+batEsc(tarPat(pick))+'" > "__LOG__" 2>&1'], true);
   var innerPath=dst+"\\"+winRel(pick);
-  if(!fileExists(innerPath)){ setStatus("Could not extract the nested bundle "+pick+" from the wrapper - see log.","err"); return true; }
+  if(!fileExists(innerPath)){ procStop(false); setStatus("Could not extract the nested bundle "+pick+" from the wrapper - see log.","err"); return true; }
   var fmt=sniffContainer(innerPath);
-  if(fmt==="iso9660"||fmt==="empty"){ setStatus("The nested archive "+baseName(pick)+" is "+(fmt==="iso9660"?"an ISO disc image":"empty/truncated")+", not a support bundle.","err"); return true; }
+  if(fmt==="iso9660"||fmt==="empty"){ procStop(false); setStatus("The nested archive "+baseName(pick)+" is "+(fmt==="iso9660"?"an ISO disc image":"empty/truncated")+", not a support bundle.","err"); return true; }
   saveInnerManifest(outer, innerPath);
   ARCHIVE=innerPath;
   appendLog("Nested bundle extracted ("+fmtSize(fileSize(innerPath))+", magic: "+(fmt||"unknown-but-plausible")+") - indexing it now.");
@@ -1917,7 +1957,7 @@ function finishToc(input){
 
 /* ---- tree mode: probe only the catalog paths (no full-tree walk) ---- */
 function runTree(input){
-  ROOT=findTreeRoot(input); if(!ROOT){ setStatus("No bundle root (README) found under that folder.","err"); return; }
+  ROOT=findTreeRoot(input); if(!ROOT){ procStop(false); setStatus("No bundle root (README) found under that folder.","err"); return; }
   PREFIX=baseName(ROOT); TOC=[]; TOCMAP={}; TOCDIR=null; TOCSORT=null;
   trace("runTree: detectTypeTree"); detectTypeTree();
   trace("runTree: buildInventory"); buildInventory();     // buildInventory branches on MODE for presence/size
@@ -2020,6 +2060,12 @@ function buildInventory(){
 }
 
 /* ---------- member read + on-demand extraction ---------- */
+/* v1.17.29: bsdtar treats the names it is asked to extract as GLOB PATTERNS, on the command line and in a
+   -T list alike. A VM called "web [old]" was therefore a character class that matched nothing: its .vmx and
+   vmware.log read as empty and the VM vanished from the inventory. Each special is wrapped in a class of
+   its own ("[[]"), which matches that character literally. "]" needs nothing outside a class, and names
+   containing a backslash never get this far (tocRelBad). */
+function tarPat(name){ return String(name).replace(/[\[*?]/g,"[$&]"); }
 /* read a small text member (README, version-get, build.txt). toc: extract single file first. */
 function extractMembersToc(rels){    // batch-extract members into EXDIR (recreates PREFIX path)
   if(!rels.length) return;
@@ -2029,7 +2075,7 @@ function extractMembersToc(rels){    // batch-extract members into EXDIR (recrea
      a BOM as part of the first filename. Console shown for multi-file batches so a long pass has
      visible progress; single on-demand extracts stay hidden as before. */
   var fso=new ActiveXObject("Scripting.FileSystemObject"), lst=(fso.GetSpecialFolder(2)+"")+"\\vsbx_"+uid()+".lst";
-  var lf=fso.CreateTextFile(lst,true,false); for(var i=0;i<rels.length;i++){ lf.Write(PREFIX+"/"+rels[i]+"\n"); } lf.Close();
+  var lf=fso.CreateTextFile(lst,true,false); for(var i=0;i<rels.length;i++){ lf.Write(tarPat(PREFIX+"/"+rels[i])+"\n"); } lf.Close();
   runBat(['"'+batEsc(TAR)+'" -xf "'+batEsc(ARCHIVE)+'" -C "'+batEsc(EXDIR)+'" -T "'+batEsc(lst)+'" > "__LOG__" 2>&1'], rels.length>1);
   try{ fso.DeleteFile(lst); }catch(e){}
 }
@@ -2243,8 +2289,8 @@ function logWasCapped(rel){ var b=lc(baseName(rel||"")); if(!b) return "";
   for(var i=0;i<LOG_TRUNC.length;i++) if(lc(LOG_TRUNC[i]).indexOf(b)===0) return LOG_TRUNC[i];
   return ""; }
 var VM_EV_MAP=[
-  [/(Folder|VirtualMachine)\.(createVM|createChildVM)(_Task)?\b/i,      "create",  "VM created"],
-  [/(Folder|VirtualMachine)\.registerVM(_Task)?\b|solo\/registervm/i,   "create",  "VM registered"],
+  [/(Folder|ResourcePool|VirtualMachine)\.(createVM|createChildVM)(_Task)?\b/i, "create",  "VM created"],
+  [/(Folder|ResourcePool|VirtualMachine)\.register(Child)?VM(_Task)?\b|solo\/registervm/i,   "create",  "VM registered"],
   [/VirtualMachine\.clone(_Task)?\b/i,                                  "create",  "VM cloned"],
   [/(VirtualMachine|ManagedEntity|Folder)\.destroy(_Task)?\b/i,         "delete",  "VM/entity DESTROYED (deleted from disk)"],
   [/VirtualMachine\.unregister(VM)?(_Task)?\b/i,                        "delete",  "VM unregistered from inventory"],
@@ -2298,8 +2344,9 @@ function esxiObjIdMap(hl){
     var vp=blocks[b].match(/<vmxCfgPath>([^<]+)<\/vmxCfgPath>/i);
     if(oi && vp){ map[oi[1]]=baseName(trimStr(vp[1])).replace(/\.vmx$/i,""); via[oi[1]]="vmInventory.xml (still registered)"; }
   }
+  var opName={};
   if(hl && hl.length){
-    var opName={}, i, om, pm, ln;
+    var i, om, pm, ln;
     for(i=0;i<hl.length;i++){ ln=hl[i];
       if(ln.indexOf("Vmsvc.vm:")<0) continue;                       // cheap prefilter before two regexes
       pm=ln.match(/sub="Vmsvc\.vm:([^"]+)"/); if(!pm) continue;
@@ -2317,7 +2364,7 @@ function esxiObjIdMap(hl){
       if(nm){ map[oid]=nm; via[oid]="recovered from hostd opID correlation - NOT in vmInventory.xml, so this VM was unregistered or deleted"; }
     }
   }
-  return {map:map, via:via};
+  return {map:map, via:via, ops:opName};
 }
 function parseVmEvents(){
   VMEV=[]; VMEV_SRC=""; var i, m;
@@ -2341,13 +2388,19 @@ function parseVmEvents(){
     var sMap=sessUserMap();   // same attribution rules as Actions: session ID first, capped time-proximity second
     for(i=0;i<lines.length;i++){ var l2=lines[i];
       if(l2.indexOf("[VpxLRO] -- BEGIN")<0) continue;
-      m=l2.match(/^(\S+Z).*opID=(\S+?)\].*\[VpxLRO\] -- BEGIN \S+ -- (vm-\d+) -- (\S+)/);
+      m=l2.match(/^(\S+Z).*opID=(\S+?)\].*\[VpxLRO\] -- BEGIN \S+(?:\s+--\s+session\[[^\]]*\]\S*)?\s+--\s+(\S+)\s+--\s+(\S+)/);
       if(!m) continue;
       var c=vmEvClassify(m[4]); if(!c) continue;                       // read-only calls (queryChangedDiskAreas, acquireTicket) are not events
+      /* v1.17.29: a create / register task runs on the FOLDER (or resource pool) that will hold the VM - the
+         VM has no vm-N yet - so the old vm-N-only pattern could never list one. Any other verb on a
+         non-VM entity (a folder rename or delete) is still not a VM event. */
+      var isVm=/^vm-\d+$/.test(m[3]);
+      if(!isVm && !(c.kind==="create" && /(create|register)(Child)?VM/i.test(m[4]))) continue;
       var sid=lineSessId(l2);
       var who=(sid && sMap[sid]) ? sMap[sid] : nearestBefore(VPXD_HUMANS,toEpoch(m[1]));
-      var vnm=VM_MOREF_NAME[m[3]]||names[m[3]]||m[3];   // parseVms runs first and resolves far more names than this pass can
+      var vnm=isVm?(VM_MOREF_NAME[m[3]]||names[m[3]]||m[3]):("(new VM in "+m[3]+")");   // parseVms runs first and resolves far more names than this pass can
       VMEV.push(mkVmEv(toEpoch(m[1]),m[1],vnm,c.kind,c.what,m[4],who,m[2],VMEV_SRC));
+      if(!isVm) VMEV[VMEV.length-1].vmNote="vpxd logs this task against the inventory folder "+m[3]+", before the VM has an identity, so the VM name is not on this line. Look for the first events of a VM name that starts at this time, or open the ESXi host bundle.";
     }
   } else if(BTYPE==="esxi"){
     parseVmwareLogs();   // v1.17.0: per-VM vmware.log lifecycle events (covers each VM's whole life since power-on, not hostd's short window)
@@ -2360,7 +2413,7 @@ function parseVmEvents(){
        silently yield empty actor/via). */
     for(i=0;i<hl.length;i++){ var h=hl[i];
       if(h.indexOf("Task Created")<0) continue;
-      m=h.match(/^(\S+Z)\s.*Task Created\s*:\s*haTask-([^-]*)-(vim\.\S+?)-\d+/);
+      m=h.match(/^(\S+Z)\s.*Task Created\s*:\s*haTask-(\S*?)-(vim\.\S+?)-\d+/);   // the entity may itself hold hyphens: "ha-folder-vm" is where creates and registers run
       if(!m) continue;
       var cc=vmEvClassify(m[3]); if(!cc) continue;
       var br=(h.match(/\[Originator@[^\]]*\]/)||[""])[0];
@@ -2371,8 +2424,13 @@ function parseVmEvents(){
          that sentence on every row for the object AND asserted a delete context on rows that were
          power-ons and snapshots. Those events happened while the VM was live; the unregister came
          later. Now the cell carries a short identity and the provenance rides in the title. */
-      var oid=m[2], nm=objs[oid]||("objID "+oid);
+      var oid=m[2], isObj=/^\d+$/.test(oid), nm=objs[oid]||("objID "+oid);
+      if(!isObj && cc.kind!=="create") continue;                       // a host- or folder-scoped task that is not a VM create / register
       var note=objVia[oid]||("objID "+oid+" could not be resolved to a VM name: it is absent from vmInventory.xml (so it was unregistered or deleted) and no hostd line tied its opID to a .vmx path.");
+      if(!isObj){ var on=oim.ops["#"+opid];                           // no objID exists yet: name it from the .vmx path hostd logs under the same opID
+        nm=on||"(new VM)";
+        note=on?("The task ran on the inventory folder "+oid+"; the name comes from the .vmx path hostd logged under the same opID.")
+               :("The task ran on the inventory folder "+oid+", before the VM had an objID, and no hostd line ties its opID to a .vmx path - so the name is not known."); }
       var via=/^esxui/i.test(opid)?"ESXi Host Client":(/^lro/i.test(opid)?"vCenter task":opid);
       var evh=mkVmEv(toEpoch(m[1]),m[1],nm,cc.kind,cc.what,m[3],trimStr(usr),via,baseName(hrel));
       evh.vmNote=note; VMEV.push(evh);
@@ -2813,7 +2871,10 @@ function rotationsOf(rel){
       for(i=0;i<names.length;i++){ var mm=names[i].match(/\.(\d+)(?:\.gz)?$/); if(mm){ var n2=parseInt(mm[1],10); if(found[n2]==null) found[n2]=dirs[d]+"/"+names[i]; } } } }
   var nums=[]; for(var k in found){ if(found.hasOwnProperty(k)) nums.push(parseInt(k,10)); }
   nums.sort(function(a,b){ return b-a; });   // highest N = oldest -> chronological order
-  var out=[]; for(i=0;i<nums.length && i<MAXROT;i++) out.push(found[nums[i]]);
+  /* v1.17.29: the cap used to take the FIRST 12 of an oldest-first list - i.e. with more rotations than that
+     it read the oldest and skipped the newest, the ones next to the live log. */
+  if(nums.length>MAXROT){ noteTrunc(base+".log: "+(nums.length-MAXROT)+" oldest rotation(s) not read (newest "+MAXROT+" of "+nums.length+")"); nums=nums.slice(nums.length-MAXROT); }
+  var out=[]; for(i=0;i<nums.length;i++) out.push(found[nums[i]]);
   return out;
 }
 /* lines of live log + (optionally / forced) its rotations, oldest first */
@@ -3462,9 +3523,10 @@ function parseLogons(){
   if(BTYPE==="esxi"){
     // auth.log - sshd Accepted/Failed
     var al=logLinesRot(resolveLog(["var/run/log/auth.log","scratch/log/auth.log","var/log/auth.log"]));
-    for(i=0;i<al.length;i++){ var ln=al[i]; var ts=(ln.match(/^(\S+Z)/)||[])[1]||"";
-      m=ln.match(RE_SSH_OK);  if(m){ ep=toEpoch(ts); LOGON.push(mkLogon(ep,ts,"OK",m[1],normIp(m[2]),"ssh","auth.log")); continue; }
-      m=ln.match(RE_SSH_BAD); if(m){ ep=toEpoch(ts); LOGON.push(mkLogon(ep,ts,"FAIL",m[1],normIp(m[2]),"ssh","auth.log")); }
+    var sst={}, sa;
+    for(i=0;i<al.length;i++){ var ln=al[i]; if(ln.indexOf(" from ")<0) continue; var ts=(ln.match(/^(\S+Z)/)||[])[1]||"";
+      ep=toEpoch(ts); sa=sshAuthOf(ln,ep,sst);
+      if(sa) LOGON.push(mkLogon(ep,ts,sa.ok?"OK":"FAIL",sa.user,sa.ip,"ssh","auth.log"));
     }
     // hostd.log - "Accepted password for user X from IP"
     var hl=logLinesRot(resolveLog(["var/run/log/hostd.log","scratch/log/hostd.log","var/log/hostd.log"]));
@@ -3482,9 +3544,10 @@ function parseLogons(){
       LOGON.push(mkLogon(ep,ts2,isFail?"FAIL":"OK",u,c,"SSO/websso","websso.log")); }
     // appliance auth.log ssh
     var val=logLinesRot(resolveLog(["var/log/auth.log"]));
-    for(i=0;i<val.length;i++){ var vt=(val[i].match(/^(\S+[\+Z][\d:]*)/)||[])[1]||"";
-      m=val[i].match(RE_SSH_OK);  if(m){ ep=toEpoch(vt); LOGON.push(mkLogon(ep,vt,"OK",m[1],normIp(m[2]),"ssh","auth.log")); continue; }
-      m=val[i].match(RE_SSH_BAD); if(m){ ep=toEpoch(vt); LOGON.push(mkLogon(ep,vt,"FAIL",m[1],normIp(m[2]),"ssh","auth.log")); }
+    var vst={}, va;
+    for(i=0;i<val.length;i++){ if(val[i].indexOf(" from ")<0) continue; var vt=(val[i].match(/^(\S+[\+Z][\d:]*)/)||[])[1]||"";
+      ep=toEpoch(vt); va=sshAuthOf(val[i],ep,vst);
+      if(va) LOGON.push(mkLogon(ep,vt,va.ok?"OK":"FAIL",va.user,va.ip,"ssh","auth.log"));
     }
     parseUtmpLogons();   // v1.17.0: binary wtmp (OS login/logout/reboot) + btmp (failed logins w/ source)
   }
@@ -3612,11 +3675,28 @@ function bfApply(){
   BF=bf; return bf;
 }
 var BF=null;
+/* v1.17.29: ESXi 8 and later put a severity token between the timestamp and the program, and a PID after the
+   program ("...Z In(14) vobd[2097521]:", "...Z In(14) shell[2100432]:") where 7.x wrote "...Z: " or
+   "...Z shell[...]:". The three patterns below demanded the 7.x layout, so on an 8.x host every shell
+   command, every esx.audit.* event and every VIB change was silently dropped. Both layouts match now. */
+var RE_SHELL  =/^(\S+Z)\s+(?:[A-Z][a-z]\(\d+\)\s+)?shell\[(\d+)\]:\s+\[([^\]]+)\]:\s+(.+)$/;
+var RE_VOBD   =/^(\S+?Z)(?::|\s+(?:[A-Z][a-z]\(\d+\)\s+)?vobd(?:\[\d+\])?:)\s+\[(\w+)\]\s+\d+us:\s+\[(esx\.audit\.[\w.]+)\]\s*(.*)$/;
+var RE_VIB_REM=/^(\S+Z)\s+(?:[A-Z][a-z]\(\d+\)\s+)?esxupdate(?:\[\d+\])?:.*VIB (\S+) is being (removed) from ImageProfile(?:\s*\(Updated\))?\s*(.*)$/;
+var RE_VIB_ADD=/^(\S+Z)\s+(?:[A-Z][a-z]\(\d+\)\s+)?esxupdate(?:\[\d+\])?:.*Adding VIB (\S+) to ImageProfile(?:\s*\(Updated\))?\s*(.*)$/;
+/* v1.17.29: a row cap must drop the OLDEST rows and say so. Logs are read oldest-first and several parsers
+   stopped at their cap, which kept the oldest entries and lost the incident window without a word. */
+function noteTrunc(note){ for(var i=0;i<LOG_TRUNC.length;i++) if(LOG_TRUNC[i]===note) return; LOG_TRUNC.push(note); appendLog("  "+note); }
+function keepNewest(rows, max, what){
+  if(rows.length<=max) return rows;
+  noteTrunc(what+": newest "+nf(max)+" of "+nf(rows.length)+" entries kept - the "+nf(rows.length-max)+" oldest are NOT in the Actions list");
+  return rows.slice(rows.length-max);
+}
+function addActs(rows){ for(var i=0;i<rows.length;i++) ACTIONS.push(rows[i]); return rows.length; }
 function parseActions(){
   ACTIONS=[]; var i,m,ep;
   if(BTYPE==="esxi"){
     var sh=logLinesRot(resolveLog(["var/run/log/shell.log","scratch/log/shell.log","var/log/shell.log"]));
-    for(i=0;i<sh.length;i++){ m=sh[i].match(/^(\S+Z)\s+shell\[(\d+)\]:\s+\[([^\]]+)\]:\s+(.+)$/); if(!m) continue;
+    for(i=0;i<sh.length;i++){ m=sh[i].match(RE_SHELL); if(!m) continue;
       ep=toEpoch(m[1]); ACTIONS.push(mkAct(ep,m[1],m[3],m[4],"shell.log","shell command")); }
     parseVobd(); parseEsxupdate();
   } else if(BTYPE==="vcsa"){
@@ -3663,8 +3743,8 @@ var APPLMGMT_WRITE=/^(create|set|update|delete|add|remove|start|stop|enable|disa
 var APPLMGMT_SENS=/logging|forward|firewall|backup|restore|network|ntp|\btime\b|shutdown|reboot|user|account|access\b|\bssh\b|update|patch|certificate|deployment/i;
 function parseApplmgmtAudit(){
   var rel=resolveLog(["var/log/vmware/applmgmt-audit/applmgmt-audit.log"]); if(!rel) return;
-  var lines=DEEPROT?logLinesRot(rel,true):logLines(rel), n=0, i;
-  for(i=0;i<lines.length && n<4000;i++){ var ln=lines[i];
+  var lines=DEEPROT?logLinesRot(rel,true):logLines(rel), n=0, i, acts=[];
+  for(i=0;i<lines.length;i++){ var ln=lines[i];
     if(ln.indexOf("Authorization request")<0) continue;
     var m=ln.match(/^(\S+?):\s.*Authorization request by user:\s*([^\s]+)\s+for service_id:\s*([^\s,]+),\s*operation_id:\s*([^\s]+)/);
     if(!m) continue;
@@ -3675,7 +3755,8 @@ function parseApplmgmtAudit(){
     var svcShort=svc.replace(/^com\.vmware\.appliance\./,"").replace(/^com\.vmware\./,"");
     var a=mkAct(toEpoch(ts.replace(" ","T")), ts.replace(" ","T"), user, svcShort+" -> "+op+(authd===false?" (DENIED)":""), "applmgmt-audit", "VAMI appliance-mgmt");
     if(APPLMGMT_SENS.test(svc+" "+op)) a.applmgmtSens=true;
-    ACTIONS.push(a); n++; }
+    acts.push(a); }
+  n=addActs(keepNewest(acts,4000,"applmgmt audit"));
   if(n) appendLog("  applmgmt audit: "+nf(n)+" appliance-mgmt CHANGE operation(s) (reads excluded)");
 }
 /* ---- vobd: the host's own audit-event stream (esx.audit.*). Live vobd.log often does NOT
@@ -3691,8 +3772,8 @@ function parseVobd(){
   if(live){ var lv=logLines(live); for(i=0;i<lv.length;i++) lines.push(lv[i]); }
   if(!lines.length) return;
   VOBD_STATS.captured=true;
-  var n=0;
-  for(i=0;i<lines.length;i++){ var m=lines[i].match(/^(\S+?Z):\s+\[(\w+)\]\s+\d+us:\s+\[(esx\.audit\.[\w.]+)\]\s*(.*)$/);
+  var n=0, acts=[];
+  for(i=0;i<lines.length;i++){ var m=lines[i].match(RE_VOBD);
     if(!m) continue;
     var ev=m[3], msg=trimStr(m[4]); VOBD_STATS.total++;
     if(/^esx\.audit\.net\.firewall/i.test(ev)){
@@ -3707,8 +3788,9 @@ function parseVobd(){
     else if(/account\./i.test(ev)) VOBD_STATS.acct++;
     else if(/lockdown/i.test(ev)) VOBD_STATS.lockdown++;
     else if(/esximage/i.test(ev)) VOBD_STATS.image++;
-    if(n<4000){ var ep2=toEpoch(m[1]); ACTIONS.push(mkAct(ep2,m[1],"host",ev+" - "+msg,"vobd","audit event (vobd)")); n++; }
+    acts.push(mkAct(toEpoch(m[1]),m[1],"host",ev+" - "+msg,"vobd","audit event (vobd)"));
   }
+  n=addActs(keepNewest(acts,4000,"vobd"));
   appendLog("  vobd: "+VOBD_STATS.total+" audit event(s), "+n+" ingested (routine firewall-ruleset churn filtered)");
 }
 /* ---- esxupdate.log: VIB / image-profile change history. One Actions row per change batch
@@ -3721,9 +3803,9 @@ function parseEsxupdate(){
   var lines=logLinesRot(rel), groups={}, order=[], i;
   for(i=0;i<lines.length;i++){
     // removals log "VIB X is being removed from ImageProfile ..."; additions log "Adding VIB X to ImageProfile ..."
-    var m=lines[i].match(/^(\S+Z)\s+esxupdate:.*VIB (\S+) is being (removed) from ImageProfile(?:\s*\(Updated\))?\s*(.*)$/);
+    var m=lines[i].match(RE_VIB_REM);
     var isAdd=false;
-    if(!m){ m=lines[i].match(/^(\S+Z)\s+esxupdate:.*Adding VIB (\S+) to ImageProfile(?:\s*\(Updated\))?\s*(.*)$/); if(m){ isAdd=true; m=[m[0],m[1],m[2],"added",m[3]]; } }
+    if(!m){ m=lines[i].match(RE_VIB_ADD); if(m){ isAdd=true; m=[m[0],m[1],m[2],"added",m[3]]; } }
     if(!m) continue;
     var minute=m[1].substring(0,16);   // group per minute
     if(!groups[minute]){ groups[minute]={ts:m[1], add:0, rem:0, profile:trimStr(m[4]||""), vibs:{}}; order.push(minute); }
@@ -3739,13 +3821,15 @@ function parseEsxupdate(){
     ESXUP_EVENTS.push(g);
     ACTIONS.push(mkAct(toEpoch(g.ts), g.ts, "esxupdate", lbl+g.add+" VIB(s) added, "+g.rem+" removed"+(g.profile?(" ("+trunc(g.profile,50)+")"):""), "esxupdate.log", "software change"));
   }
-  var prevSig="", pend=null, pendN=0, pendLast="", emitted=0;
+  var prevSig="", pend=null, pendN=0, pendLast="", emitted=0, batches=[];
   for(i=0;i<order.length;i++){ var g=groups[order[i]]; var sig=gsig(g);
     if(pend && sig===prevSig && g.rem===0 && g.add<=2){ pendN++; pendLast=g.ts; continue; }
-    if(pend && emitted<60){ emit(pend, pendN, pendLast); emitted++; }
+    if(pend) batches.push([pend, pendN, pendLast]);
     pend=g; pendN=1; pendLast=g.ts; prevSig=sig;
   }
-  if(pend && emitted<60){ emit(pend, pendN, pendLast); emitted++; }
+  if(pend) batches.push([pend, pendN, pendLast]);
+  batches=keepNewest(batches,60,"esxupdate.log change batches");
+  for(emitted=0;emitted<batches.length;emitted++) emit(batches[emitted][0], batches[emitted][1], batches[emitted][2]);
   if(order.length) appendLog("  esxupdate: "+order.length+" raw batch(es) -> "+emitted+" event(s) after collapsing recurring re-stages");
 }
 /* ---- VCSA SSO identity audit (sso-events/audit_events.log): PrincipalManagement etc.
@@ -3753,7 +3837,7 @@ function parseEsxupdate(){
    with acting user + client IP. Login* events are skipped (websso already covers logons). ---- */
 function parseSsoAudit(){
   var rel=resolveLog(["var/log/audit/sso-events/audit_events.log"]); if(!rel) return;
-  var lines=logLinesRot(rel), n=0, i;
+  var lines=logLinesRot(rel), n=0, i, acts=[];
   for(i=0;i<lines.length;i++){ var ln=lines[i];
     var m=ln.match(/^(\S+?Z)\s+\{/); if(!m) continue;
     var ty=(ln.match(/"type":"([^"]*)"/)||[])[1]||"";
@@ -3762,9 +3846,9 @@ function parseSsoAudit(){
     var cli=(ln.match(/"client":"([^"]*)"/)||[])[1]||"";
     var desc=(ln.match(/"description":"((?:[^"\\]|\\.)*)"/)||[])[1]||"";
     desc=desc.replace(/\\"/g,'"').replace(/\\\\/g,"\\");
-    ACTIONS.push(mkAct(toEpoch(m[1]), m[1], usr+(cli?(" from "+cli):""), ty.replace(/^com\.vmware\.sso\./,"")+": "+desc, "sso audit", "SSO identity event"));
-    if(++n>=4000) break;
+    acts.push(mkAct(toEpoch(m[1]), m[1], usr+(cli?(" from "+cli):""), ty.replace(/^com\.vmware\.sso\./,"")+": "+desc, "sso audit", "SSO identity event"));
   }
+  n=addActs(keepNewest(acts,4000,"SSO identity audit"));
   if(n) appendLog("  sso audit: "+n+" identity event(s)");
 }
 /* ---- VCSA appliance shell command history from Linux auditd EXECVE records.
@@ -3780,18 +3864,18 @@ function auditRotations(){
 function parseAuditd(){
   var rots=auditRotations(); if(!rots.length) return;
   var files = DEEPROT ? rots : [rots[rots.length-1]];   // newest rotation by default; all with deep-scan
-  var seen={}, n=0, scanned=0, i, f;
+  var seen={}, n=0, scanned=0, i, f, acts=[];
   for(f=0;f<files.length;f++){ var lines=logLines(files[f]);
     for(i=0;i<lines.length;i++){ var ln=lines[i]; if(ln.indexOf("type=EXECVE")<0) continue; scanned++;
       var tm=ln.match(/audit\((\d+)\.\d+:/); var ep=tm?parseInt(tm[1],10):0;
       var args=[], am, are=/a\d+="((?:[^"\\]|\\.)*)"/g; while((am=are.exec(ln))) args.push(am[1]);
       if(!args.length) continue; var cmd=args.join(" ");
       if(AUDIT_ROUTINE.test(cmd)) continue;                 // routine appliance automation
-      var key=cmd; if(seen[key]){ seen[key]++; continue; } seen[key]=1;
-      ACTIONS.push(mkAct(ep, isoFromEpoch(ep), "appliance", cmd, "auditd", "appliance command (auditd)"));
-      if(++n>=2000) break; }
-    if(n>=2000) break;
+      var key="#"+cmd; if(seen[key]){ seen[key]++; continue; } seen[key]=1;
+      acts.push(mkAct(ep, isoFromEpoch(ep), "appliance", cmd, "auditd", "appliance command (auditd)")); }
   }
+  if(acts.length>2000) acts.sort(function(a,b){ return a.epoch-b.epoch; });
+  n=addActs(keepNewest(acts,2000,"auditd"));
   if(n||scanned) appendLog("  auditd: "+scanned+" execve scanned, "+n+" non-routine command(s) ("+files.length+" rotation"+(files.length===1?"":"s")+")");
 }
 function isoFromEpoch(ep){ if(!ep) return ""; var d=new Date(ep*1000); function p(x){return x<10?("0"+x):x;}
@@ -3957,7 +4041,7 @@ function parseRhttp(){
    qualified where the bare verb is ambiguous. `vim.view.View.destroy` must stay OUT (UI teardown), so
    destroy is matched only on VirtualMachine/ManagedEntity/Folder. Read-only calls (queryChangedDiskAreas,
    acquireTicket, retrieveContent...) are simply absent from the list. */
-var ACT_METHOD=/(_Task\b|SessionManager\.(login|logout|loginBy)|setEntityPermissions|resetEntityPermissions|removeEntityPermissions|AddAuthorizationRole|UpdateAuthorizationRole|RemoveAuthorizationRole|CreateUser|DeleteUser|UpdateUser|AddGroup|ServiceSystem\.(start|restart|updatePolicy)|FirewallSystem\.(disableRuleset|updateDefaultPolicy)|deleteDirectory|deleteFile|deleteDatastoreFile|deleteVirtualDisk|(VirtualMachine|ManagedEntity|Folder)\.destroy\b|VirtualMachine\.(unregister(VM)?|powerOn|powerOff|reset|suspend|shutdownGuest|rebootGuest|standbyGuest|reconfigure|relocate|migrate|clone|createSnapshot(Ex)?|removeSnapshot|removeAllSnapshots|revertToSnapshot|consolidateVMDisks|markAsTemplate|markAsVirtualMachine|createVM|createChildVM|registerVM)\b|ManagedEntity\.rename\b)/i;
+var ACT_METHOD=/(_Task\b|SessionManager\.(login|logout|loginBy)|setEntityPermissions|resetEntityPermissions|removeEntityPermissions|AddAuthorizationRole|UpdateAuthorizationRole|RemoveAuthorizationRole|CreateUser|DeleteUser|UpdateUser|AddGroup|ServiceSystem\.(start|restart|updatePolicy)|FirewallSystem\.(disableRuleset|updateDefaultPolicy)|deleteDirectory|deleteFile|deleteDatastoreFile|deleteVirtualDisk|(VirtualMachine|ManagedEntity|Folder)\.destroy\b|VirtualMachine\.(unregister(VM)?|powerOn|powerOff|reset|suspend|shutdownGuest|rebootGuest|standbyGuest|reconfigure|relocate|migrate|clone|createSnapshot(Ex)?|removeSnapshot|removeAllSnapshots|revertToSnapshot|consolidateVMDisks|markAsTemplate|markAsVirtualMachine|createVM|createChildVM|registerVM)\b|(Folder|ResourcePool)\.(createVM|createChildVM|registerVM|registerChildVM)\b|ManagedEntity\.rename\b)/i;
 /* nearest preceding human login, CAPPED: an unbounded rule attributed a task to whoever logged in
    hours earlier. Beyond ATTR_MAXGAP the actor is reported unknown instead of guessed. Session-ID
    correlation (sessUserMap) is tried FIRST by the callers; this is only the disclosed fallback. */
@@ -4231,7 +4315,7 @@ var ANALYSIS_ERRS=[];
 /* run one analysis stage isolated: a malformed log fails only its own stage, not the whole pass */
 function safeStep(name, fn){ try{ fn(); }catch(e){ ANALYSIS_ERRS.push(name); appendLog("  ["+name+"] FAILED: "+(e&&e.message?e.message:e)); } }
 function runAnalysis(){
-  if(!BTYPE){ setStatus("Detect a bundle first.","err"); return; }
+  if(!BTYPE){ if(!BUSY) procStop(false); setStatus("Could not tell whether this is an ESXi or a vCenter bundle - no logs were analysed.","err"); return; }
   if(BUSY){ setStatus("Busy - wait for the current run.","err"); return; }
   BUSY=true; $("anBtn").disabled=true; LOG_TRUNC=[]; ANALYSIS_ERRS=[]; logCacheClear(); VPXD_LINES=null;
   appendLog("=== log analysis: "+typeLabel()+" bundle, mode="+MODE+" ===");
@@ -4447,6 +4531,17 @@ function ransomLogInd(){
     +(lost.length?(" - EVIDENCE DESTROYED: "+lost.join(", ")+" exist ONLY as ciphertext, so any check reading them is UNKNOWABLE, not clear."):"")
     +(kept.length?(" - PARTIAL: "+kept.join(", ")+" were encrypted too, but a plain replacement exists (the service re-created it after the rename), so it covers only what happened AFTER the encryption - treat its start time as the encryption window, not as the start of activity."):""));
 }
+/* v1.17.29: which logs a LOGON verdict rests on. "All logins from local addresses" and "no failed logins" are
+   only true of logs that were read: with auth.log missing they were still reported as clear. ok = every
+   primary logon source was captured; otherwise why names the missing ones and what WAS read. */
+var HOSTD_RELS=["var/run/log/hostd.log","scratch/log/hostd.log","var/log/hostd.log"];
+var VC_AUTH_RELS=["var/log/auth.log"], VC_SSO_RELS=["var/log/vmware/sso/websso.log"];
+function logonSrcState(){
+  var need=(BTYPE==="vcsa")?[VC_SSO_RELS,VC_AUTH_RELS]:[AUTH_RELS,HOSTD_RELS], why=[], read=[], i;
+  for(i=0;i<need.length;i++){ var s=srcState(need[i]); if(s.ok) read.push(baseName(s.rel)); else why.push(s.why); }
+  return why.length ? {ok:false, why:why.join("; ")+(read.length?(" (only "+read.join(", ")+" could be read, and it shows none)"):"")} : {ok:true, why:""};
+}
+function vpxdSrcState(){ return vpxdSelectedRels().length?{ok:true, why:""}:{ok:false, why:"vpxd.log not captured in this bundle - not checkable"}; }
 function buildIndicators(){
   INDIC=[]; var ext=logonExternal();
   if(BTYPE==="esxi"){
@@ -4462,7 +4557,7 @@ function buildIndicators(){
        bill of health written from destroyed evidence. srcState() makes the difference explicit. */
     INDIC.push(indSrc("SSH / ESXi Shell used", (ssh||sshEn), (ssh?(ssh+" SSH login(s)"):"")+(sshEn?((ssh?", ":"")+sshEn+" enable command(s)"):""),
       auSt.ok?shSt:auSt, "no SSH logins in auth.log, no enable command in shell.log"));
-    INDIC.push(ind("External source IP on login", ext.n?"hit":"clear", ext.n?(ext.n+" login(s) from "+ext.ips.slice(0,4).join(", ")):"all logins from local/RFC1918"));
+    INDIC.push(indSrc("External source IP on login", ext.n, ext.n+" login(s) from "+ext.ips.slice(0,4).join(", "), logonSrcState(), "all logins from local/RFC1918"));
     INDIC.push(indSrc("Host-encryption change / recovery-key access", encT, encT+" command(s) - esxcli system settings encryption", shSt, "none in shell.log"));
     INDIC.push(indSrc("Mass VM power-off / process kill", pk, pk+" command(s)", shSt, "none in shell.log"));
     INDIC.push(indSrc("Firewall disabled", fw, fw+" command(s)", shSt, "none in shell.log"));
@@ -4472,11 +4567,12 @@ function buildIndicators(){
     var acc=NODE.acceptance||""; INDIC.push(ind("VIB acceptance downgraded", acc?(/community/i.test(acc)?"hit":"clear"):"na", acc?("acceptance level: "+acc):"software-acceptance-get not captured"));
     INDIC.push(bfIndicator());
   } else if(BTYPE==="vcsa"){
-    INDIC.push(ind("External source IP on login", ext.n?"hit":"clear", ext.n?(ext.n+" login(s) from "+ext.ips.slice(0,4).join(", ")):"all logins from local/RFC1918"));
+    INDIC.push(indSrc("External source IP on login", ext.n, ext.n+" login(s) from "+ext.ips.slice(0,4).join(", "), logonSrcState(), "all logins from local/RFC1918"));
     INDIC.push(bfIndicator());
-    INDIC.push(ind("Suspicious sudo / shell command", actCount("download/decoder")+actCount("netcat")+actCount("executable staged")?"hit":"clear", "auth.log sudo command review"));
-    INDIC.push(ind("Destructive / authz-changing vCenter task", destructiveCount()?"hit":"clear", destructiveCount()?(destructiveCount()+" task(s) - VM/file deletion, power-off, unregister, snapshot removal, or role/permission/user change"):"no VM deletion, power-off, unregister or authz change in the window"));
-    INDIC.push(ind("Host service / firewall changed via vCenter", exposureCount()?"hit":"clear", exposureCount()?(exposureCount()+" task(s) - enabling SSH on a host from vCenter is a known vCenter->ESXi step; vpxd does not name the service, so confirm in the host's own bundle (vobd ssh.enabled)"):"no host service or firewall change in the window"));
+    var sud=actCount("download/decoder")+actCount("netcat")+actCount("executable staged");
+    INDIC.push(indSrc("Suspicious sudo / shell command", sud, sud+" command(s) - auth.log sudo command review", srcState(VC_AUTH_RELS), "auth.log sudo command review"));
+    INDIC.push(indSrc("Destructive / authz-changing vCenter task", destructiveCount(), destructiveCount()+" task(s) - VM/file deletion, power-off, unregister, snapshot removal, or role/permission/user change", vpxdSrcState(), "no VM deletion, power-off, unregister or authz change in the window"));
+    INDIC.push(indSrc("Host service / firewall changed via vCenter", exposureCount(), exposureCount()+" task(s) - enabling SSH on a host from vCenter is a known vCenter->ESXi step; vpxd does not name the service, so confirm in the host's own bundle (vobd ssh.enabled)", vpxdSrcState(), "no host service or firewall change in the window"));
   }
 }
 /* One indicator for the whole family. Reports the SHAPE it found, and when clear says why the raw
@@ -4490,6 +4586,8 @@ function bfIndicator(){
     if(nb) d.push(nb+" brute-force burst(s), worst "+bf.worstBurst+" fails/"+(BF_WIN/60)+"min ("+bf.bursts[0].user+" from "+bf.bursts[0].ip+")");
     if(ns) d.push(ns+" password spray(s), worst "+bf.worstSpray+" users/"+(BF_SPRAY_WIN/60)+"min from "+bf.sprays[0].ip);
     return ind("Brute force / password spray", "hit", d.join("; ")); }
+  var bsrc=logonSrcState();
+  if(!bsrc.ok) return ind("Brute force / password spray", "na", (bf.nFail?(bf.nFail+" failed auth event(s) seen and no attack shape in them, but "):"")+bsrc.why);
   if(!bf.nFail) return ind("Brute force / password spray", "clear", "no failed authentications in the window");
   return ind("Brute force / password spray", "clear",
     bf.nFail+" failed auth event(s), but no attack SHAPE: worst burst "+bf.worstBurst+" fails/"+(BF_WIN/60)+"min for one user+IP (threshold "+BF_FAILS+", "+BF_FAILS_EXT+" if public), worst spray "+bf.worstSpray+" user(s)/"+(BF_SPRAY_WIN/60)+"min from one IP (threshold "+BF_SPRAY_USERS+") - scattered failures over a long log are typos / stale saved passwords, not guessing");
@@ -4779,7 +4877,7 @@ function nvdMerge(j){
       } else {
         if(fx.build && lf) NVD.corroborated++;
         /* keep the local verdict where it rests on a config cross-check NVD cannot do (SLP state, AD join) */
-        if(fx.build && !/slp|encryption|AD integration/i.test(local.basis||"")){ local.verdict=verdict; local.basis=basis; }
+        if(fx.build && (local.verdict==="verify" || !/slp|encryption|AD[ -]integrat/i.test(local.basis||""))){ local.verdict=verdict; local.basis=basis; }
         local.src = fx.build ? ((lf?"cve.json corroborated by ":"")+"NVD (vendor CNA)") : (local.src||"cve.json");
       }
       local.kev=local.kev||kev; local.sev=local.sev||sev; if(url) local.url=local.url||url;
@@ -4829,7 +4927,7 @@ function nvdStart(){
     NVD.state="ok"; NVD.when=isoNow(); NVD.n=nSeen;
     NVD.err = failMsg ? ("partial: "+failMsg) : "";
     appendLog("NVD: "+NVD.n+" applicable CVE(s) - "+NVD.added+" added, "+NVD.corroborated+" corroborated, "+NVD.conflicted+" CONFLICT(s)"+(failMsg?(" ["+failMsg+"]"):""));
-    renderCves();
+    secCveRefresh();
   }
   function oneDone(){ if(--pending<=0) finish(); }
   function ask(url, label){
@@ -4875,12 +4973,17 @@ function buildCves(){
   for(i=0;i<list.length;i++){ var c=list[i]; if(!c||!c.id) continue;
     try{
       if(c.rule==="slp"){
-        var slp=readMember("commands/localcli_system-slp-stats-get.txt"), slpRun = slp && !/not running/i.test(slp);
+        var slp=trimStr(readMember("commands/localcli_system-slp-stats-get.txt")), slpRun = slp && !/not running/i.test(slp);
+        /* v1.17.29: "mitigated" needs the capture that SHOWS SLP stopped. With no capture, or no build number,
+           an unpatched host was reported as safe; it is now "verify", which NVD's build check may settle. */
         CVES.push(cve(c.id,c.vmsa,c.title,
-          slpRun ? (b<c.fix?"exposed":"review") : (b>=c.fix?"patched":"mitigated"),
-          "host build "+(b||"?")+"; fixed ≥ "+(c.fixLabel||c.fix)+"; SLP service "+(slp?(slpRun?"RUNNING":"not running (mitigated)"):"state not captured")));
+          !b ? ((slp && !slpRun)?"mitigated":"verify")
+             : (slpRun ? (b<c.fix?"exposed":"review") : (b>=c.fix?"patched":(slp?"mitigated":"verify"))),
+          "host build "+(b||"?")+"; fixed ≥ "+(c.fixLabel||c.fix)+"; SLP service "+(slp?(slpRun?"RUNNING":"not running (mitigated)"):"state NOT CAPTURED - cannot be called mitigated, check it on the host")));
       } else if(c.rule==="ad"){
         var ad=adJoined();
+        if(!ad && !trimStr(readMember("commands/lw-lsa_get-status.txt"))){   // v1.17.29: no evidence either way is not "not joined"
+          CVES.push(cve(c.id,c.vmsa,c.title,"verify","AD join state not captured in this bundle - check whether the host is domain-joined, then compare with "+c.vmsa+" (host build "+(b||"?")+")")); continue; }
         CVES.push(cve(c.id,c.vmsa,c.title, ad?"review":"na",
           ad ? ("AD integration "+(ad==="maybe"?"config present (verify join)":"joined")+" - confirm patch vs "+c.vmsa+" (host build "+(b||"?")+")") : "host not AD-integrated"));
       } else if(c.rule==="line"){
@@ -5184,6 +5287,7 @@ function advChangedMap(){
 }
 function secShellCount(){ var n=0; for(var i=0;i<ACTIONS.length;i++){ if(/shell/i.test(ACTIONS[i].akind||"")) n++; } return n; }
 function secLogIntegrity(){ var n=0; for(var i=0;i<PERSIST.length;i++){ var f=PERSIST[i]; if(f.cat==="Log integrity" && f.verdict==="suspect") n++; } return n; }
+function secLogMissing(){ var o=[]; for(var i=0;i<PERSIST.length;i++){ var f=PERSIST[i]; if(f.cat==="Log integrity" && f.verdict==="na") o.push(f.name); } return o; }
 /* ---- VIB (installed package) inventory: rogue/unsigned-VIB persistence check ----
    commands/localcli_software-vib-list.txt = fixed-width: Name / Version / Vendor / Acceptance Level / Install Date.
    Malicious ESXi persistence (e.g. VirtualPita/VirtualGate) ships as CommunitySupported VIBs from odd vendors,
@@ -5240,16 +5344,26 @@ function buildVibChecks(GH){
   secAdd(GH,"VIB inventory", "pass",
     VIBS.length+" VIBs: "+certified+" VMwareCertified / "+accepted+" VMwareAccepted / "+partner+" PartnerSupported / "+community.length+" CommunitySupported; "+thirdParty+" non-VMware"+(vlist.length?(" ("+vlist.sort().join(", ")+")"):""));
 }
+/* v1.17.29: the Patch-state row, on its own so the NVD reply can refresh it. It counted everything that was
+   not exposed / review as "clear" - including "verify", which means the tool could NOT decide - and it was
+   built before NVD answered, so it could read PASS above a table that had just gained exposed CVEs. */
+function secCveRow(){
+  var GP="Patch state", exp=0, rev=0, vfy=0, i, v;
+  for(i=0;i<CVES.length;i++){ v=CVES[i].verdict; if(v==="exposed") exp++; else if(v==="review") rev++; else if(v==="verify") vfy++; }
+  var bld=(NODE.version?NODE.version+" ":"")+(NODE.build||"");
+  if(CVES.length) secAdd(GP,"Known-CVE exposure (advisory)", exp?"fail":((rev||vfy)?"warn":"pass"),
+    "running "+bld+" - "+exp+" exposed / "+rev+" review / "+vfy+" undecided (manual check) / "+(CVES.length-exp-rev-vfy)+" clear of "+CVES.length+" tracked CVEs; the per-CVE table with VMSA links is directly above");
+  else secAdd(GP,"Known-CVE exposure","na","no CVE checks apply to this bundle type/version");
+}
+function secCveRefresh(){
+  for(var i=0;i<SECPOST.length;i++) if(SECPOST[i].grp==="Patch state"){ secCveRow(); SECPOST[i]=SECPOST.pop(); break; }   // replace in place
+  if(!BUSY && ANALYZED && (TAB==="sec" || TAB==="overview")){ if(TAB==="sec") renderSecurity(); else { renderCves(); renderAnStats(); } } else renderCves();
+}
 function buildSecurity(){
   SECPOST=[];
   var GP="Patch state", GH="Hardening controls", GL="Log-corroborated controls";
   // --- patch state (both types): summarize the CVE panel verdicts ---
-  var exp=0, rev=0, i;
-  for(i=0;i<CVES.length;i++){ if(CVES[i].verdict==="exposed") exp++; else if(CVES[i].verdict==="review") rev++; }
-  var bld=(NODE.version?NODE.version+" ":"")+(NODE.build||"");
-  if(CVES.length) secAdd(GP,"Known-CVE exposure (advisory)", exp?"fail":(rev?"warn":"pass"),
-    "running "+bld+" - "+exp+" exposed / "+rev+" review / "+(CVES.length-exp-rev)+" clear of "+CVES.length+" tracked CVEs; the per-CVE table with VMSA links is directly above");
-  else secAdd(GP,"Known-CVE exposure","na","no CVE checks apply to this bundle type/version");
+  var i; secCveRow();
   if(BTYPE==="esxi"){
     // --- hardening (config captures) ---
     var adv=advChangedMap();
@@ -5308,16 +5422,21 @@ function buildSecurity(){
     secAdd(GH,"NTP time sync", vnc?(vsrv?"pass":"fail"):"na", vnc?(vsrv?"servers configured":"no servers configured"):"not captured");
   }
   // --- log-corroborated (both types; uses the parsed Logons/Actions) ---
-  var ssh=sshLoginCount();
-  secAdd(GL,"SSH access observed in logs", ssh?"warn":"pass", ssh?(ssh+" SSH login event(s) - SSH is enabled and used in practice; review the Logons tab"):"no SSH logins in the captured window");
+  /* v1.17.29: PASS needs a log that was read. An absent source is n/a (and leaves the score), as in the
+     indicators panel; a positive count still wins, since evidence from anywhere is evidence. */
+  var ssh=sshLoginCount(), stA=srcState(BTYPE==="vcsa"?VC_AUTH_RELS:AUTH_RELS), stS=srcState(SHELL_RELS), stL=logonSrcState();
+  secAdd(GL,"SSH access observed in logs", ssh?"warn":(stA.ok?"pass":"na"), !ssh&&!stA.ok?stA.why:ssh?(ssh+" SSH login event(s) - SSH is enabled and used in practice; review the Logons tab"):"no SSH logins in the captured window");
   var sc=secShellCount();
-  if(BTYPE==="esxi") secAdd(GL,"ESXi Shell usage observed", sc?"warn":"pass", sc?(sc+" shell command(s) recorded - review the Actions tab"):"no shell activity in the captured window");
+  if(BTYPE==="esxi") secAdd(GL,"ESXi Shell usage observed", sc?"warn":(stS.ok?"pass":"na"), !sc&&!stS.ok?stS.why:sc?(sc+" shell command(s) recorded - review the Actions tab"):"no shell activity in the captured window");
   var ext=logonExternal();
-  secAdd(GL,"Logons from external (public) IPs", ext.n?"fail":"pass", ext.n?(ext.n+" logon(s) from "+ext.ips.length+" public IP(s): "+ext.ips.slice(0,5).join(", ")+" - management plane reachable from outside"):"all logon sources private/local");
+  secAdd(GL,"Logons from external (public) IPs", ext.n?"fail":(stL.ok?"pass":"na"), !ext.n&&!stL.ok?stL.why:ext.n?(ext.n+" logon(s) from "+ext.ips.length+" public IP(s): "+ext.ips.slice(0,5).join(", ")+" - management plane reachable from outside"):"all logon sources private/local");
   var lf=logonFail();
-  secAdd(GL,"Failed-login volume", lf>=10?"warn":"pass", lf+" failed login(s) in the window"+(lf>=10?" - possible guessing/spray; check the Logons tab":""));
+  secAdd(GL,"Failed-login volume", lf>=10?"warn":(stL.ok?"pass":"na"), lf+" failed login(s) in the window"+(lf<10&&!stL.ok?(", but "+stL.why):"")+(lf>=10?" - possible guessing/spray; check the Logons tab":""));
   var li=secLogIntegrity();
-  secAdd(GL,"Log integrity", li?"warn":"pass", li?(li+" key log(s) empty/truncated (see Persistence) - logging tamper or rollover"):"key logs present with content");
+  var liNa=secLogMissing(), liAll=0; for(i=0;i<PERSIST.length;i++) if(PERSIST[i].cat==="Log integrity") liAll++;
+  secAdd(GL,"Log integrity", li?"warn":((liNa.length||!liAll)?"na":"pass"),
+    li?(li+" key log(s) empty/truncated (see Persistence) - logging tamper or rollover"+(liNa.length?("; not captured: "+liNa.join(", ")):""))
+      :(!liAll?"no key log was checked":(liNa.length?((liAll-liNa.length)+" of "+liAll+" key logs present with content; NOT captured, so not checkable: "+liNa.join(", ")):"key logs present with content")));
   if(BTYPE==="esxi"){
     if(!VOBD_STATS || !VOBD_STATS.captured) secAdd(GL,"Host audit events (vobd)","na","vobd log/rotations not captured");
     else { var vh=VOBD_STATS.ssh+VOBD_STATS.shell+VOBD_STATS.acct+VOBD_STATS.lockdown+VOBD_STATS.fw;
@@ -5622,7 +5741,7 @@ function readMemberBounded(path, rel){
 function catMember(rel){
   if(MODE==="tree"){ try{ var p=ROOT+"\\"+winRel(rel); return fileExists(p)?readMemberBounded(p,rel):""; }catch(e){ return ""; } }
   var fso=new ActiveXObject("Scripting.FileSystemObject"), tmp=fso.GetSpecialFolder(2)+"", out=tmp+"\\vsbcat_"+uid()+".dat";
-  runBat(['"'+batEsc(TAR)+'" -xOf "'+batEsc(ARCHIVE)+'" "'+batEsc(PREFIX+"/"+rel)+'" > "'+batEsc(out)+'" 2>nul'], false);
+  runBat(['"'+batEsc(TAR)+'" -xOf "'+batEsc(ARCHIVE)+'" "'+batEsc(tarPat(PREFIX+"/"+rel))+'" > "'+batEsc(out)+'" 2>nul'], false);
   var t=""; try{ if(fso.FileExists(out)){ t=readMemberBounded(out,rel); fso.DeleteFile(out); } }catch(e){}
   return t;
 }
@@ -5634,7 +5753,7 @@ function extractStripToTemp(rels){
   /* -T list file = ONE archive pass for all .vmx (the old argv batches of 25 cost one full
      archive traversal EACH). Plain FSO write, NO BOM - bsdtar would eat it as a filename. */
   var lst=(fso.GetSpecialFolder(2)+"")+"\\vsbvmx_"+uid()+".lst";
-  var lf=fso.CreateTextFile(lst,true,false); for(var i=0;i<rels.length;i++){ lf.Write(PREFIX+"/"+rels[i]+"\n"); } lf.Close();
+  var lf=fso.CreateTextFile(lst,true,false); for(var i=0;i<rels.length;i++){ lf.Write(tarPat(PREFIX+"/"+rels[i])+"\n"); } lf.Close();
   runBat(['"'+batEsc(TAR)+'" -xf "'+batEsc(ARCHIVE)+'" -C "'+batEsc(base)+'" --strip-components=1 -T "'+batEsc(lst)+'" > "__LOG__" 2>&1'], false);
   try{ fso.DeleteFile(lst); }catch(e){}
   return base;
@@ -6271,7 +6390,7 @@ function parseVms(){ VMS=[]; VCSA_VM_META=null;
   trace("    parseVms: findVmxRels");
   var rels=findVmxRels(); appendLog("  VMs: "+nf(rels.length)+" .vmx in bundle");
   trace("    parseVms: "+rels.length+" vmx; runningVms");
-  var run=runningVms(), got=0;
+  var run=runningVms(), got=0, unread=[];
   if(rels.length){
     var base = (MODE==="toc") ? extractStripToTemp(rels) : "";
     try{
@@ -6279,8 +6398,13 @@ function parseVms(){ VMS=[]; VCSA_VM_META=null;
         var path = MODE==="tree" ? (ROOT+"\\"+winRel(rel)) : (base+"\\"+winRel(rel));
         var txt=""; try{ if(fileExists(path)) txt=readUtf8(path); }catch(e){}
         if(!txt) txt=catMember(rel);                 // MAX_PATH / deep-path fallback via stdout
-        if(!txt) continue; got++; VMS.push(parseVmx(txt, rel, run)); }
+        /* v1.17.29: a .vmx that is in the bundle but cannot be read is still a VM - it used to be skipped,
+           so the inventory was short with nothing to say so. Listed by file name, marked, disclosed. */
+        if(!txt){ var uv=parseVmx("", rel, run); uv.unread=true; uv.os="(.vmx could not be read)"; uv.blob+=" .vmx could not be read"; VMS.push(uv); unread.push(rel); continue; }
+        got++; VMS.push(parseVmx(txt, rel, run)); }
       appendLog("  VMs: parsed "+nf(got)+"/"+nf(rels.length));
+      if(unread.length){ var unote=unread.length+" .vmx file(s) could not be read (empty or not extractable) - listed by file name only";
+        LOG_TRUNC.push(unote); appendLog("  "+unote+": "+unread.slice(0,10).join(", ")); }
     } finally {
       /* VM configurations are case evidence - they must not linger in %TEMP% after the run */
       if(base && !deleteTree(base)) appendLog("  WARNING: could not remove temp extraction dir "+base+" - VM config copies remain there; delete it manually.");
@@ -6676,7 +6800,7 @@ function vmLogText(rel){
   else {
     var fso=new ActiveXObject("Scripting.FileSystemObject");
     path=(fso.GetSpecialFolder(2)+"")+"\\vsbcat_"+uid()+".dat"; tmpCopy=true;
-    runBat(['"'+batEsc(TAR)+'" -xOf "'+batEsc(ARCHIVE)+'" "'+batEsc(PREFIX+"/"+rel)+'" > "'+batEsc(path)+'" 2>nul'], false);
+    runBat(['"'+batEsc(TAR)+'" -xOf "'+batEsc(ARCHIVE)+'" "'+batEsc(tarPat(PREFIX+"/"+rel))+'" > "'+batEsc(path)+'" 2>nul'], false);
     if(!fileExists(path)) return out;
   }
   out.size=fileSize(path);
@@ -6689,13 +6813,20 @@ function vmLogText(rel){
   if(tmpCopy){ try{ new ActiveXObject("Scripting.FileSystemObject").DeleteFile(path); }catch(e){} }
   return out;
 }
+var VMLOG_EVMAX=600;
 function parseVmLog(cfgRel){
-  var logs=vmLogRels(cfgRel), ev=[], i, j, lastMig=0, pendTake=-1, capped=[];
+  /* v1.17.29: events are collected PER FILE and the newest VMLOG_EVMAX are kept. The 600-row stop used to
+     fire while reading a file from its start, so a busy VM showed the oldest events of its newest log and
+     never reached the recent ones - and nothing said the list had been cut. The migration de-dupe is per
+     file too: files are read newest first, so a clock carried across them went backwards. */
+  var logs=vmLogRels(cfgRel), all=[], dropped=0, i, j, capped=[];
+  function newest(max){ if(all.length<=max) return; all.sort(function(a,b){ return a.epoch-b.epoch; });
+    dropped+=all.length-max; all=all.slice(all.length-max); }
   for(i=0;i<logs.length;i++){ var got=vmLogText(logs[i]); var txt=got.txt; if(!txt) continue;
     if(got.capped) capped.push(baseName(logs[i])+" ("+fmtSize(got.size)+")");
-    var lines=txt.split("\n"), src=baseName(logs[i]);
-    for(j=0;j<lines.length && ev.length<600;j++){ var ln=lines[j];
-      var m=ln.match(/^(\S+Z)\s.*VigorTransportProcessClientPayload:\s*opID=(\S+)\s+seq=\d+:\s*Receiving\s+(\S+)\s+request/);
+    var lines=txt.split("\n"), src=baseName(logs[i]), ev=[], lastMig=0, pendTake=-1;
+    for(j=0;j<lines.length;j++){ var ln=lines[j];
+      var m=ln.match(/^(\S+Z)[\s|].*VigorTransportProcessClientPayload:\s*opID=(\S+)\s+seq=\d+:\s*Receiving\s+(\S+)\s+request/);
       if(m && VMLOG_METH.test(m[3])){ var meth=m[3], op=m[2];
         var kind=/^Snapshot\./.test(meth)?"snapshot":(/^GuestOps\./.test(meth)?"guest-op":(/Migrate/.test(meth)?"migrate":"power"));
         if(kind==="migrate"){ var t=toEpoch(m[1]); if(t-lastMig<15){ lastMig=t; continue; } lastMig=t; }
@@ -6734,9 +6865,10 @@ function parseVmLog(cfgRel){
         via:(fop?(/^esxui/i.test(fop)?"ESXi Host Client":((/^lro/i.test(fop)||/^host-/i.test(fop))?"vCenter task":"direct API / vim-cmd")):"VMX itself (no opID)"),
         detail:fe.detail, src:src});
     }
+    all=all.concat(ev); newest(VMLOG_EVMAX);
   }
-  ev.sort(function(a,b){ return a.epoch-b.epoch; });
-  return {logs:logs, events:ev, capped:capped};
+  all.sort(function(a,b){ return a.epoch-b.epoch; });
+  return {logs:logs, events:all, capped:capped, dropped:dropped};
 }
 function vmEvClass(k){ return k==="snapshot"?"warn":(k==="guest-op"?"hit":(k==="power"?"":"")); }
 function openVm(cfgRel, vmName){
@@ -6788,6 +6920,7 @@ function openVm(cfgRel, vmName){
       +(snap?(' &middot; <b>'+snap+' snapshot op(s)'+(del?(", "+del+" delete/consolidate"):"")+'</b>'):'')
       +(poff?(' &middot; '+poff+' power-off'):'')+(gop?(' &middot; <span style="color:#ff8b8b">'+gop+' guest-op</span>'):'')
       +(vc?(' &middot; '+vc+' via vCenter'):'')+'. opID <span class="mono">lro-*</span> = a vCenter task (join it in vpxa/vpxd).</div>';
+    if(r.dropped) h+='<div class="maxwarn" style="font-size:11px;margin-bottom:6px">&#9888; Showing the newest '+nf(r.events.length)+' events - '+nf(r.dropped)+' older event(s) in these logs are not listed.</div>';
     /* a partial read must never look complete - these logs run to hundreds of MB and only the
        first and last 2 MB are parsed, so the middle is UNREAD, not empty. */
     if(r.capped && r.capped.length) h+='<div class="maxwarn" style="font-size:11px;margin-bottom:6px" title="'+esc("Only the first and last "+fmtSize(VMLOG_CLICK_HEAD)+" of each oversized log were read - the middle was NOT parsed, so events there are missing rather than absent. Open the log itself from the Key Files tab for the full history.")+'">&#9888; Large log(s) read head+tail only: '+esc(r.capped.join(', '))+'</div>';
@@ -6864,6 +6997,17 @@ function rTags(r){ var h="", i, t=r.tags||[]; for(i=0;i<t.length;i++) h+='<span 
 function rScoreCell(r){ return '<td class="mono nw"><span class="sc '+rScCls(r.score)+'">'+r.score+'</span> '+rTags(r)+'</td>'; }
 function rRowCls(r){ return r.score>=5?' class="rf"':(r.score>=3?' class="rw"':''); }
 /* one place decides "is this row in the report", so a capped table can always say what it dropped */
+/* v1.17.29: which rows a capped table keeps. It printed the first REPORT_MAX in table order - for the
+   timeline and most logs that is the OLDEST, so the report could omit the incident itself. The highest-scored
+   rows are kept first, then the newest; the table then prints in its usual order. */
+function rPick(rows){
+  if(rows.length<=REPORT_MAX) return rows;
+  var ix=[], keep={}, out=[], i; for(i=0;i<rows.length;i++) ix.push(i);
+  ix.sort(function(a,b){ var x=rows[a], y=rows[b], d=(y.score||0)-(x.score||0); return d?d:(((y.epoch||0)-(x.epoch||0))||(a-b)); });
+  for(i=0;i<REPORT_MAX;i++) keep[ix[i]]=1;
+  for(i=0;i<rows.length;i++) if(keep[i]) out.push(rows[i]);
+  return out; }
+function rPickNote(total,what){ return total>REPORT_MAX?('<p class="muted">Showing '+nf(REPORT_MAX)+' of '+nf(total)+' '+what+' (report cap): the highest-scored rows first, then the most recent. The rows left out are the oldest of the lowest-scored. Export the tab to CSV for the complete set.</p>'):''; }
 function rCapped(total){ return total>REPORT_MAX?REPORT_MAX:total; }
 function rCapNote(total,what){ return total>REPORT_MAX?('<p class="muted">Showing the first '+nf(REPORT_MAX)+' of '+nf(total)+' '+what+' (report cap). Export the tab to CSV for the complete set.</p>'):''; }
 function rWinLabel(){ var f="", t=""; try{ f=trimStr($("dfrom").value||""); t=trimStr($("dto").value||""); }catch(e){}
@@ -7190,7 +7334,7 @@ function buildReportHtml(){
   } else if(BF){
     h.push('<p class="muted">No brute-force burst or password spray met threshold ('+BF_FAILS+' failures per user/IP in '+BF_WIN+'s, '+BF_FAILS_EXT+' from an external IP, or '+BF_SPRAY_USERS+' distinct users from one IP in '+BF_SPRAY_WIN+'s). Worst observed: '+BF.worstBurst+' failure(s) in a burst window, '+BF.worstSpray+' distinct user(s) from one IP.</p>');
   }
-  if(lrows.length){ var lcap=rCapped(lrows.length); h.push(rCapNote(lrows.length,"logons"));
+  if(lrows.length){ h.push(rPickNote(lrows.length,"logons")); lrows=rPick(lrows); var lcap=lrows.length;
     h.push('<table><tr><th>Score / tags</th><th>When (UTC)</th><th>Result</th><th>User</th><th>Source IP</th><th>Method</th><th>Log</th></tr>');
     for(i=0;i<lcap;i++){ var lg=lrows[i];
       h.push('<tr'+rRowCls(lg)+'>'+rScoreCell(lg)+'<td class="mono nw">'+rEsc(lg.when)+'</td><td class="mono">'+rEsc(lg.result)+'</td>'
@@ -7202,7 +7346,7 @@ function buildReportHtml(){
   /* ---- login sessions ---- */
   if(SESSIONS.length){ var srows=[]; for(i=0;i<SESSIONS.length;i++) if(rWinPass(SESSIONS[i])) srows.push(SESSIONS[i]);
     h.push(rSection("r-sess","Login sessions ("+nf(srows.length)+")","login paired to logout"+(rWinLabel()?("; "+rEsc(rWinLabel())):"")+"; loopback and brief sessions are hidden in the tab, listed here"));
-    var scap=rCapped(srows.length); h.push(rCapNote(srows.length,"sessions"));
+    h.push(rPickNote(srows.length,"sessions")); srows=rPick(srows); var scap=srows.length;
     h.push('<table><tr><th>Login (UTC)</th><th>Logout (UTC)</th><th>Duration</th><th>User</th><th>Source IP</th><th>Session ID</th><th>Via / client</th><th>Log</th></tr>');
     for(i=0;i<scap;i++){ var se=srows[i]; var sext=se.ip&&!ipIsLocal(se.ip);
       h.push('<tr'+(sext?' class="rw"':'')+'><td class="mono nw'+(se.inTs?'':' muted')+'">'+rEsc(se.inTs||"(pre-window)")+'</td>'
@@ -7215,11 +7359,11 @@ function buildReportHtml(){
     h.push('</table><p class="muted">A blank logout means the session was never paired: still active at capture, started before the log window, or a failed login. An API session is any client, not only an interactive human.</p>'); }
 
   /* ---- actions ---- */
-  var acap=rCapped(ACTIONS.length);
+  var arows=rPick(ACTIONS), acap=arows.length;
   h.push(rSection("r-act","Actions ("+nf(ACTIONS.length)+", "+flagged(ACTIONS).length+" flagged)"));
-  if(ACTIONS.length){ h.push(rCapNote(ACTIONS.length,"actions"));
+  if(ACTIONS.length){ h.push(rPickNote(ACTIONS.length,"actions"));
     h.push('<table><tr><th>Score / tags</th><th>When (UTC)</th><th>Actor</th><th>Action / command</th><th>Kind</th><th>Log</th></tr>');
-    for(i=0;i<acap;i++){ var ac=ACTIONS[i];
+    for(i=0;i<acap;i++){ var ac=arows[i];
       h.push('<tr'+rRowCls(ac)+'>'+rScoreCell(ac)+'<td class="mono nw">'+rEsc(ac.when)+'</td><td class="mono">'+rEsc(ac.actor)+'</td>'
         +'<td class="mono">'+rEsc(trunc(ac.cmd,220))+'</td><td class="mono muted">'+rEsc(ac.akind)+'</td>'
         +'<td class="mono muted">'+rEsc(ac.src)+'</td></tr>'); }
@@ -7228,9 +7372,8 @@ function buildReportHtml(){
 
   /* ---- timeline ---- */
   if(TIMELINE.length){ var trows=[]; for(i=0;i<TIMELINE.length;i++) if(rWinPass(TIMELINE[i])) trows.push(TIMELINE[i]);
-    var tcap=rCapped(trows.length);
     h.push(rSection("r-time","Timeline ("+nf(trows.length)+")","logons and actions merged, time-ordered"+(rWinLabel()?("; "+rEsc(rWinLabel())):"")));
-    h.push(rCapNote(trows.length,"timeline events"));
+    h.push(rPickNote(trows.length,"timeline events")); trows=rPick(trows); var tcap=trows.length;
     h.push('<table><tr><th>Score / tags</th><th>When (UTC)</th><th>Kind</th><th>Detail</th><th>Log</th></tr>');
     for(i=0;i<tcap;i++){ var tr=trows[i];
       h.push('<tr'+rRowCls(tr)+'>'+rScoreCell(tr)+'<td class="mono nw">'+rEsc(tr.when)+'</td><td class="mono">'+rEsc(tr.kind)+'</td>'
@@ -7436,6 +7579,21 @@ function makeReport(){
    Reuses every single-bundle parser; runs each host fully then snapshots + resets.
    ============================================================ */
 var FLEET=[], FLEETMODE=false, FLEET_CANDS=[], FLEET_I=0, FLEET_HOSTS={}, FLEET_REUSE=true;
+/* v1.17.29: EVERY candidate is accounted for. A bundle that failed (unreadable index, cache that could not be
+   validated, a thrown stage) used to be logged as "not a bundle" and left out, and a second capture of a
+   host already seen was dropped as a duplicate AFTER overwriting the first one's output folder - so the
+   roster looked complete with evidence missing from it.
+     FLEET_FAILED - {path, host, why, skip}: skip=true is a file that is not a bundle, else a host NOT analysed
+     FLEET_DIRS   - which source each output folder was used for in this run, so two never share one
+     FLEET_RUN    - the per-host loop is live (window.onerror must not clear BUSY under it) */
+var FLEET_FAILED=[], FLEET_DIRS={}, FLEET_RUN=false, FLEET_RID=0;
+function fleetFail(path, host, why){ return {failed:true, path:String(path), host:host||guessHost(path)||baseName(path), why:why}; }
+function fleetFailedHosts(){ var n=0; for(var i=0;i<FLEET_FAILED.length;i++) if(!FLEET_FAILED[i].skip) n++; return n; }
+function fleetHostCount(){ var h=[]; for(var i=0;i<FLEET.length;i++) h.push(FLEET[i].host); return distinct(h).length; }
+/* how many captures of this host are on the roster, and which one this is */
+function fleetCapture(r){ var n=0, me=0; for(var i=0;i<FLEET.length;i++){ if(lc(FLEET[i].host)!==lc(r.host)) continue; n++; if(FLEET[i]===r) me=n; } return {n:n, i:me}; }
+function fleetCountLabel(){ var c=FLEET.length, u=fleetHostCount(), f=fleetFailedHosts();
+  return u+" host(s)"+(c>u?(" ("+c+" captures)"):"")+(f?(", "+f+" NOT ANALYSED"):""); }
 /* ---- reuse of a host's saved analysis (snapshot.json under _Processed) ----
    A full roster snapshot is persisted next to the other _Processed outputs. On a
    re-run we reload it (skipping the whole extract+parse pipeline) when the source
@@ -7546,7 +7704,8 @@ function resolveBundleDesc(path){
     var a=findInnerArchive(path); if(a) return {path:path,mode:"toc",archive:a,host:guessHost(a)||guessHost(path)}; return null; }
   if(fileExists(path) && isArchive(path)){
     var fmt=sniffContainer(path);
-    if(fmt==="iso9660"||fmt==="empty"){ appendLog("Fleet: skipping "+baseName(path)+" - "+(fmt==="iso9660"?("ISO disc image"+((function(){var l=isoVolumeLabel(path);return l?(" '"+l+"'"):"";})())):"empty/truncated file")+", not a support bundle."); return null; }
+    if(fmt==="iso9660"||fmt==="empty"){ appendLog("Fleet: skipping "+baseName(path)+" - "+(fmt==="iso9660"?("ISO disc image"+((function(){var l=isoVolumeLabel(path);return l?(" '"+l+"'"):"";})())):"empty/truncated file")+", not a support bundle.");
+      return fmt==="empty" ? {bad:"no archive header - the file is empty, still copying, or truncated", host:guessHost(path)} : null; }
     return {path:path,mode:"toc",archive:path,host:guessHost(path)}; }
   return null;
 }
@@ -7598,13 +7757,20 @@ function resetHostGlobals(){ TOC=[]; TOCMAP={}; TOCDIR=null; TOCSORT=null; PREFI
 function processHostSync(path){
   var tp="h"+FLEET_I+" "+baseName(path);
   touchOutputLock();                     // heartbeat: a long fleet run must not look abandoned
-  if(LOCK_LOST){ trace(tp+" | SKIPPED - output folder lock lost"); appendLog("  = "+baseName(path)+" SKIPPED: the output folder lock was lost to another instance."); return null; }   // v1.17.28 (F3)
+  if(LOCK_LOST){ trace(tp+" | SKIPPED - output folder lock lost"); appendLog("  = "+baseName(path)+" SKIPPED: the output folder lock was lost to another instance."); return fleetFail(path,"","the output folder lock was lost to another instance"); }   // v1.17.28 (F3)
   trace(tp+" | ENTER processHostSync");
   trace(tp+" | resolveBundleDesc (magic-byte sniff)");
   var d=resolveBundleDesc(path); if(!d){ trace(tp+" | resolveBundleDesc -> null (skip)"); return null; }
+  if(d.bad){ trace(tp+" | unreadable: "+d.bad); return fleetFail(path, d.host, d.bad); }
   resetHostGlobals(); MODE=d.mode; ARCHIVE=d.archive||""; ROOT=d.root||"";
   var host=sanitHost(d.host||baseName(path)); if(!host) host="host"+FLEET_I;
-  LASTOUTDIR=fleetBase()+"\\"+host; EXDIR=LASTOUTDIR+"\\_extracted"; NODEDIR=LASTOUTDIR+"\\_nodecfg"; ensureDir(LASTOUTDIR);
+  /* v1.17.29: two captures of one host get a folder each. The suffix is a digest of the SOURCE PATH, so a
+     re-run finds the same folder again and its saved analysis stays reusable. */
+  var folder=host, claimed=FLEET_DIRS["#"+lc(folder)];
+  if(claimed && claimed!==lc(path)){ folder=host+"_"+digest64(lc(path)).substring(0,8);
+    appendLog("  = "+host+": another capture of this host is in this fleet - using its own output folder "+folder); }
+  FLEET_DIRS["#"+lc(folder)]=lc(path);
+  LASTOUTDIR=fleetBase()+"\\"+folder; EXDIR=LASTOUTDIR+"\\_extracted"; NODEDIR=LASTOUTDIR+"\\_nodecfg"; ensureDir(LASTOUTDIR);
   trace(tp+" | mode="+MODE+" host="+host+" -> bindSourceCache");
   /* two same-short-name hosts sharing this folder can no longer feed each other stale extractions.
      v1.17.17: fails closed - a host whose cache cannot be validated is SKIPPED with a logged reason
@@ -7613,16 +7779,19 @@ function processHostSync(path){
   if(!bindSourceCache(LASTOUTDIR, (MODE==="tree")?ROOT:ARCHIVE, MODE)){
     trace(tp+" | bindSourceCache FAILED (skip - stale cache from another capture could not be cleared)");
     appendLog("  = "+host+" SKIPPED: cached extractions from a different capture could not be validated or removed in "+LASTOUTDIR+".");
-    return null; }
+    return fleetFail(path, host, "cached extractions from a different capture could not be cleared from "+LASTOUTDIR); }
   var sig=snapSig(path, ARCHIVE, MODE, ROOT);
   if(FLEET_REUSE){ var cached=loadSnapshot(LASTOUTDIR, sig);
     if(cached){ trace(tp+" | reused cached snapshot"); appendLog("  = "+host+" reused saved analysis from "+(cached.analyzedAt||"?")+" (source and analysis settings unchanged, skipped re-parse)"); return cached; }
     else if(SNAP_WHY) appendLog("  = "+host+" saved analysis NOT reused - "+SNAP_WHY); }
-  $("hostName").value=host;
+  $("hostName").value=host; HOST_TOUCHED=false;
   trace(tp+" | detectType");
-  if(MODE==="toc"){ if(!readTocSync(ARCHIVE)){ trace(tp+" | readTocSync failed (skip)"); return null; } detectType(); }
+  if(MODE==="toc"){ if(!readTocSync(ARCHIVE)){ trace(tp+" | readTocSync failed (skip)"); return fleetFail(path, host, "the archive could not be indexed (damaged, truncated or not a tar/zip archive)"); } detectType(); }
   else { PREFIX=baseName(ROOT); detectTypeTree(); }
-  if(!BTYPE){ trace(tp+" | no BTYPE (skip)"); return null; }                    // wrapper / not a real bundle -> skip
+  if(!BTYPE){ trace(tp+" | no BTYPE (skip)");
+    if(TOC_PARTIAL) return fleetFail(path, host, "the archive index is incomplete ("+TOC_PARTIAL+") and stops before the files that identify it");
+    if(/^(esx|vc)-|vcsa|support/i.test(baseName(path))) return fleetFail(path, host, "named like a support bundle but holds no ESXi / vCenter markers - an outer wrapper? Extract the nested bundle and scan again");
+    return null; }                    // not a bundle -> skip
   trace(tp+" | buildInventory");   buildInventory();
   trace(tp+" | extractKeyFilesToc"); extractKeyFilesToc();
   trace(tp+" | parseNode"); parseNode(); gcNow();   // one up-front archive pass per host (extractKeyFilesToc no-ops in tree mode / on re-runs)
@@ -7795,7 +7964,7 @@ function triageFleet(){
   try{ DEEPROT = !!$("deepRot").checked; }catch(eDR){ DEEPROT=false; }
   appendLog("=== FLEET discovery under "+root+" ==="+(FLEET_REUSE?" (reuse cached analysis where source unchanged)":" (forced fresh re-analysis)"));
   setStatus("Fleet: scanning "+root+" for bundles…","muted");
-  FLEET=[]; FLEET_HOSTS={}; FLEET_I=0;
+  FLEET=[]; FLEET_HOSTS={}; FLEET_I=0; FLEET_FAILED=[]; FLEET_DIRS={};
   ensureDir(fleetBase()); traceInit("fleet"); procStart("Fleet Scan");   // crash tracer: _fleet\_fleet-trace.txt - last line = crashing stage
   /* v1.17.21 (P5): one lock for the whole fleet base - a fleet run owns every _fleet\<host> under it,
      so a second instance scanning the same folder would fight it host for host. */
@@ -7812,6 +7981,7 @@ function triageFleet(){
   BUSY=true; $("fleetBtn").disabled=true; $("procBtn").disabled=true; FLEETMODE=true;
   showEl("results",false); showEl("corrCard",false); showEl("fleetCard",true);
   $("typepill").className="pill"; $("typepill").innerHTML="fleet mode";
+  FLEET_RUN=true; FLEET_RID=RUNID;
   window.setTimeout(fleetStep, 30);
 }
 /* One host per tick. EVERYTHING after the fleetDone() check is inside try/finally: only
@@ -7820,14 +7990,16 @@ function triageFleet(){
    tick. The run then stopped part-way through the fleet looking finished. The next tick is now
    scheduled in the finally, so no single host can end the run. */
 function fleetStep(){
+  if(RUNID!==FLEET_RID){ FLEET_RUN=false; return; }   // another run took over: never interleave with it
   if(FLEET_I>=FLEET_CANDS.length){ fleetDone(); return; }
   var path=FLEET_CANDS[FLEET_I]; FLEET_I++;
   try{
     setStatus("Fleet: processing "+FLEET_I+"/"+FLEET_CANDS.length+" - "+baseName(path)+"…","muted");
-    var rec=null; try{ rec=processHostSync(path); }catch(e){ appendLog("  host "+baseName(path)+" FAILED: "+(e&&e.message?e.message:e)); }
-    if(rec){ var k="#"+lc(rec.host); if(!FLEET_HOSTS[k]){ FLEET_HOSTS[k]=1; FLEET.push(rec); appendLog("  + "+rec.host+" ("+rec.type+") risk="+rec.risk); }
-      else appendLog("  (dup host "+rec.host+" - skipped)"); }
-    else appendLog("  - "+baseName(path)+": not a bundle / wrapper - skipped");
+    var rec=null; try{ rec=processHostSync(path); }catch(e){ rec=fleetFail(path,"","the analysis raised an error: "+(e&&e.message?e.message:e)); }
+    if(rec && rec.failed){ FLEET_FAILED.push(rec); appendLog("  ! "+rec.host+" NOT ANALYSED - "+rec.why+"  ["+path+"]"); }
+    else if(rec){ var k="#"+lc(rec.host); FLEET.push(rec); FLEET_HOSTS[k]=(FLEET_HOSTS[k]||0)+1;
+      appendLog("  + "+rec.host+" ("+rec.type+") risk="+rec.risk+(FLEET_HOSTS[k]>1?(" - capture "+FLEET_HOSTS[k]+" of this host, kept as its own row"):"")); }
+    else { FLEET_FAILED.push({failed:true, skip:true, path:path, host:baseName(path), why:"not a support bundle"}); appendLog("  - "+baseName(path)+": not a support bundle - skipped"); }
     renderRoster();
   }catch(eStep){
     try{ appendLog("  fleet step "+FLEET_I+" ("+baseName(path)+") raised: "+(eStep&&eStep.message?eStep.message:eStep)+" - continuing with the next bundle."); }catch(eL){}
@@ -7885,14 +8057,19 @@ function hostSetsIntersect(a,b){ if(!a||!b) return false; var s={}; for(var i=0;
   for(var j=0;j<b.length;j++){ if(s[baseHost(b[j])]) return true; } return false; }
 function fleetDone(){
   trace("fleetDone: entry, "+FLEET.length+" host(s)");
-  BUSY=false; $("fleetBtn").disabled=false; $("procBtn").disabled=false;
+  FLEET_RUN=false; BUSY=false; $("fleetBtn").disabled=false; $("procBtn").disabled=false;
+  try{ fleetFinish(); }
+  catch(e){ procStop(false); appendLog("fleet summary FAILED: "+(e&&e.message?e.message:e)); setStatus("Fleet triage ran, but its summary failed: "+(e&&e.message?e.message:e),"err"); }
+}
+function fleetFinish(){
+  var nFail=fleetFailedHosts();
   assignClusters();
   FLEET.sort(function(a,b){ var ca=a.clusterUuid||"~"+a.host, cb=b.clusterUuid||"~"+b.host; if(ca!==cb) return ca<cb?-1:1; return b.risk-a.risk; });
   trace("fleetDone: renderRoster"); renderRoster();
-  setStatus("Fleet triage complete - "+FLEET.length+" host(s) from "+FLEET_CANDS.length+" candidate(s).","ok");
+  setStatus("Fleet triage "+(nFail?"finished INCOMPLETE":"complete")+" - "+fleetCountLabel()+" from "+FLEET_CANDS.length+" candidate(s)."+(nFail?" The rows marked NOT ANALYSED say why.":""), nFail?"err":"ok");
   var nc=0,seen={}; for(var i=0;i<FLEET.length;i++){ if(FLEET[i].clusterUuid&&!seen[FLEET[i].clusterUuid]){ seen[FLEET[i].clusterUuid]=1; nc++; } }
-  $("fleetInfo").innerHTML=FLEET.length+" host(s), "+nc+" cluster(s) &middot; "+fleetBase();
-  procStop(true); trace("fleetDone: COMPLETE");
+  $("fleetInfo").innerHTML=esc(fleetCountLabel())+", "+nc+" cluster(s) &middot; "+fleetBase();
+  procStop(!nFail); trace("fleetDone: COMPLETE");
 }
 function fmtAnalyzed(r){ var t=r.analyzedAt?isoShort(r.analyzedAt):"-";
   var tag = r.reused ? ' <span class="tag cmd" title="Reused from _Processed - source bundle unchanged">cached</span>'
@@ -7902,7 +8079,10 @@ function renderRoster(){
   var q=lc(trimStr($("fq").value||"")); var rows=[];
   for(var i=0;i<FLEET.length;i++){ var r=FLEET[i]; if(q && (r.host+" "+r.type+" "+r.build+" "+(r.serial||"")).toLowerCase().indexOf(q)<0) continue; rows.push(r); }
   var h='<thead><tr><th title="The host each bundle belongs to, from the bundle content (not the folder name). Click a row to drill into that host&#39;s full triage.">Host</th><th title="vSAN sub-cluster the host belongs to, so cluster-mates sit together. Each cluster has its own chip COLOUR - same colour, same cluster (identity only, it carries no severity). A vCenter is tied to a cluster, and takes its colour, when it shares a task opID with one of that cluster&#39;s hosts, manages one by name, or manages one by host MoRef (vpxd&#39;s host-N joined to that host&#39;s own vpxa.log) - the MoRef join is the one that works when hosts were registered by IP. &#39;standalone&#39; means no vSAN sub-cluster was found; a plain &#39;vCenter&#39; chip means no cluster in THIS fleet could be tied to it.">Cluster</th><th title="ESXi (vm-support) or vCenter (vc-support) - detected from the bundle content, which decides the whole analysis surface.">Type</th><th title="Product version and build, used for the CVE-exposure comparison.">Version / build</th><th title="Hardware serial / service tag, for tying a host to the physical asset.">Serial / service tag</th><th title="VMs found for this host (running in brackets). ESXi: from .vmx. vCenter: reconstructed from logs.">VMs</th><th title="Curated key artifacts present vs expected. A low ratio means a thin bundle - findings may be absent simply because the evidence was not collected.">Key files</th><th title="Total logons parsed, and how many scored 3+ (external IP, failure clusters, privileged). External source IPs are counted separately in the risk score.">Logons (flagged)</th><th title="Total actions parsed, and how many scored 3+ (suspicious shell commands, destructive/authz vCenter tasks).">Actions (flagged)</th><th title="Persistence &amp; tampering checks that came back suspect/review for this host.">Persist</th><th title="Intrusion / ransomware indicators triggered on this host.">Indicators</th><th title="Known-CVE exposure verdicts needing attention (advisory - confirm against the VMSA).">CVE</th><th title="Composite sort key: indicators*3 + persistence*2 + flagged logons + flagged actions + IOC*2 + external logons. A ranking aid to order the work, NOT a verdict.">Risk</th><th title="When this host was last processed. Re-runs reuse the saved analysis from _Processed when the source bundle is unchanged (untick &quot;reuse cached&quot; to force a fresh pass).">Analyzed</th></tr></thead><tbody>';
-  if(!rows.length) h+='<tr><td colspan="14" class="muted">No hosts yet.</td></tr>';
+  if(!rows.length) h+='<tr><td colspan="14" class="muted">'+(FLEET.length?'No host matches the filter.':(FLEET_RUN?'No hosts yet.':'No host was analysed.'))+'</td></tr>';
+  /* v1.17.29: hosts that could not be analysed lead the roster - a missing host must not look like a clean one */
+  for(i=0;i<FLEET_FAILED.length;i++){ var ff=FLEET_FAILED[i]; if(ff.skip || (q && lc(ff.host+" "+ff.path).indexOf(q)<0)) continue;
+    h+='<tr class="row-flag" title="'+esc(ff.path)+'"><td><b>'+esc(ff.host)+'</b> <span class="tag ioc">NOT ANALYSED</span></td><td colspan="13">'+esc(ff.why)+' <span class="muted mono">'+esc(ff.path)+'</span></td></tr>'; }
   for(i=0;i<rows.length;i++){ var r=rows[i]; var rc=r.risk>=8?"row-flag":(r.risk>=3?"row-warn":"");
     /* v1.17.14: colour BY CLUSTER, not by "is it a cluster" - every chip used to be the same blue, so
        telling two clusters apart meant reading the letter. "standalone" stays muted text (an absence,
@@ -7914,6 +8094,7 @@ function renderRoster(){
                           : "No vSAN sub-cluster: vSAN is disabled on this host, or the bundle carries no localcli vsan cluster get output.");
     h+='<tr class="'+rc+'" data-h="'+i+'" style="cursor:pointer" title="Open full triage for '+esc(r.host)+'">'
       +'<td><b>'+esc(r.host)+'</b>'
+        +(function(c){ return c.n>1?(' <span class="tag info" title="'+esc("The fleet holds "+c.n+" captures of this host. Each is analysed separately and keeps its own row; cross-host counts treat them as one host. This one: "+r.srcPath)+'">capture '+c.i+' of '+c.n+'</span>'):''; })(fleetCapture(r))
         /* v1.17.17: a truncated bundle used to join the roster looking exactly like a whole one. Every
            "absent" count in this row is then a floor, not a fact - say so on the row itself. */
         +(r.indexPartial?(' <span class="tag ioc" title="'+esc("INCOMPLETE ARCHIVE INDEX - "+r.indexPartial+". Members past the damage were never listed, so the key-file, VM and log counts on this row are LOWER BOUNDS and any 'absent' artifact may simply be unreadable. Re-copy this bundle from source and re-scan before reporting on it.")+'">PARTIAL</span>'):'')
@@ -7939,8 +8120,10 @@ function renderRoster(){
   for(var t=0;t<trs.length;t++){ if(trs[t].getAttribute("data-h")!=null){ trs[t].onclick=function(){ drillHost(rows[parseInt(this.getAttribute("data-h"),10)]); }; } }
   setupColResizeFor($("fleetTbl"),"fleet"); freezeThs($("fleetScroll"));
 }
-function drillHost(rec){ if(!rec) return; FLEETMODE=false; showEl("fleetCard",false);
-  $("inPath").value=rec.srcPath; $("hostName").value=rec.host; HOST_TOUCHED=true; OUT_TOUCHED=false; syncOutDir();
+function drillHost(rec){ if(!rec) return;
+  if(BUSY){ setStatus("Busy - wait for the current run to finish before opening a host.","err"); return; }
+  FLEETMODE=false; showEl("fleetCard",false);
+  $("inPath").value=rec.srcPath; $("hostName").value=rec.host; HOST_TOUCHED=true; HOST_FOR=rec.srcPath; PATH_SEEN=rec.srcPath; OUT_TOUCHED=false; syncOutDir();
   setStatus("Opening "+rec.host+"…","muted"); window.setTimeout(analyze, 30);
 }
 /* v1.17.27 (R8): one sentence on how complete a fleet row's analysis is, for the report and CSV */
@@ -7953,26 +8136,31 @@ function fleetCompleteness(r){
   if(!o.length) return r.indexTree ? "complete (extracted tree - not verifiable)" : "complete";
   return o.join("; ");
 }
-function fleetExport(){ if(!FLEET.length){ setStatus("No fleet to export.","err"); return; }
-  var out=["Host,Type,Version,Build,Serial,KeyPresent,KeyTotal,KeyMissing,Logons,LogonFlagged,LogonExternal,Actions,ActionFlagged,PersistFlagged,Indicators,CVEFlagged,IOCHits,Risk,Analyzed,Reused,IndexPartial,ParserFailures,LogsTruncated,Completeness"];
-  for(var i=0;i<FLEET.length;i++){ var r=FLEET[i]; out.push([cqx(r.host),cqx(r.type),cqx(r.version),cqx(r.build),cqx(r.serial||""),r.keyPresent,r.keyTotal,r.keyMiss,r.logons,r.logonFlagged,r.logonExt,r.actions,r.actFlagged,r.persistFlagged,r.indicHits,r.cveFlag,r.iocHits,r.risk,cqx(r.analyzedAt||""),(r.reused?1:0),cqx(r.indexPartial||""),cqx((r.parserFailures||[]).join("; ")),cqx((r.logsTruncated||[]).join("; ")),cqx(fleetCompleteness(r))].join(",")); }
+function fleetExport(){ if(!FLEET.length && !FLEET_FAILED.length){ setStatus("No fleet to export.","err"); return; }
+  var out=["Host,Type,Version,Build,Serial,KeyPresent,KeyTotal,KeyMissing,Logons,LogonFlagged,LogonExternal,Actions,ActionFlagged,PersistFlagged,Indicators,CVEFlagged,IOCHits,Risk,Analyzed,Reused,IndexPartial,ParserFailures,LogsTruncated,Completeness,Source"];
+  for(var i=0;i<FLEET.length;i++){ var r=FLEET[i]; out.push([cqx(r.host),cqx(r.type),cqx(r.version),cqx(r.build),cqx(r.serial||""),r.keyPresent,r.keyTotal,r.keyMiss,r.logons,r.logonFlagged,r.logonExt,r.actions,r.actFlagged,r.persistFlagged,r.indicHits,r.cveFlag,r.iocHits,r.risk,cqx(r.analyzedAt||""),(r.reused?1:0),cqx(r.indexPartial||""),cqx((r.parserFailures||[]).join("; ")),cqx((r.logsTruncated||[]).join("; ")),cqx(fleetCompleteness(r)),cqx(r.srcPath||"")].join(",")); }
+  for(i=0;i<FLEET_FAILED.length;i++){ var ff=FLEET_FAILED[i], row=[cqx(ff.host)]; while(row.length<23) row.push("");
+    row.push(cqx((ff.skip?"SKIPPED - ":"NOT ANALYSED - ")+ff.why)); row.push(cqx(ff.path)); out.push(row.join(",")); }
   var p=fleetBase()+"\\roster_"+nowStamp()+".csv"; try{ writeUtf8(p,out.join("\r\n")); setStatus("Roster → "+p,"ok"); }catch(e){ setStatus("Export failed: "+e.message,"err"); }
 }
-function fleetReport(){ if(!FLEET.length){ setStatus("No fleet to report.","err"); return; }
+function fleetReport(){ if(!FLEET.length && !FLEET_FAILED.length){ setStatus("No fleet to report.","err"); return; }
   var d=new Date(); function p(x){return x<10?("0"+x):x;} var gen=d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+" "+p(d.getHours())+":"+p(d.getMinutes());
   var h=['<!doctype html><html><head><meta charset="utf-8"><title>vSphere Fleet Analysis Report</title>',
     '<style>:root{color-scheme:light}body{font-family:Segoe UI,Arial,sans-serif;margin:24px;background:#fff;color:#1b2330;font-size:13px}h1{font-size:20px;margin:0}h2{font-size:14px;border-bottom:2px solid #1f6feb;padding-bottom:3px;margin:18px 0 8px;color:#0b2a5b}table{border-collapse:collapse;width:100%;font-size:12px;margin:6px 0}th,td{border:1px solid #ccd2da;padding:4px 7px;text-align:left}th{background:#eef2f7}.hit{color:#b00020;font-weight:700}.muted{color:#6a7686}.mono{font-family:Consolas,monospace}</style></head><body>',
-    '<h1>vSphere Fleet Analysis Report</h1><div class="muted">'+FLEET.length+' host(s) &middot; generated '+gen+' &middot; tool v'+APP_VERSION+'</div>',
-    '<h2>Roster (by risk)</h2><table><tr><th>Host</th><th>Type</th><th>Version/Build</th><th>Serial</th><th>KeyFiles</th><th>Logons(flag)</th><th>Actions(flag)</th><th>Persist</th><th>Indicators</th><th>CVE</th><th>IOC</th><th>Risk</th><th>Completeness</th></tr>'];
-  for(var i=0;i<FLEET.length;i++){ var r=FLEET[i]; h.push('<tr><td><b>'+esc(r.host)+'</b></td><td>'+esc(r.type)+'</td><td class="mono">'+esc((r.version?r.version+" ":"")+r.build)+'</td><td class="mono">'+esc(r.serial||"-")+'</td><td>'+r.keyPresent+'/'+r.keyTotal+'</td><td'+(r.logonFlagged?' class="hit"':'')+'>'+r.logons+' ('+r.logonFlagged+')'+(r.logonExt?(' ext '+r.logonExt):'')+'</td><td'+(r.actFlagged?' class="hit"':'')+'>'+r.actions+' ('+r.actFlagged+')</td><td'+(r.persistFlagged?' class="hit"':'')+'>'+r.persistFlagged+'</td><td'+(r.indicHits?' class="hit"':'')+'>'+r.indicHits+'</td><td>'+r.cveFlag+'</td><td>'+r.iocHits+'</td><td><b>'+r.risk+'</b></td><td'+(/^complete/.test(fleetCompleteness(r))?'':' class="hit"')+'>'+esc(fleetCompleteness(r))+'</td></tr>'); }
+    '<h1>vSphere Fleet Analysis Report</h1><div class="muted">'+esc(fleetCountLabel())+' &middot; generated '+gen+' &middot; tool v'+APP_VERSION+'</div>',
+    '<h2>Roster (by cluster, then risk)</h2><table><tr><th>Host</th><th>Type</th><th>Version/Build</th><th>Serial</th><th>KeyFiles</th><th>Logons(flag)</th><th>Actions(flag)</th><th>Persist</th><th>Indicators</th><th>CVE</th><th>IOC</th><th>Risk</th><th>Completeness</th></tr>'];
+  for(var i=0;i<FLEET.length;i++){ var r=FLEET[i]; var cap=fleetCapture(r); h.push('<tr><td><b>'+esc(r.host)+'</b>'+(cap.n>1?('<br><span class="muted mono">capture '+cap.i+' of '+cap.n+': '+esc(baseName(r.srcPath))+'</span>'):'')+'</td><td>'+esc(r.type)+'</td><td class="mono">'+esc((r.version?r.version+" ":"")+r.build)+'</td><td class="mono">'+esc(r.serial||"-")+'</td><td>'+r.keyPresent+'/'+r.keyTotal+'</td><td'+(r.logonFlagged?' class="hit"':'')+'>'+r.logons+' ('+r.logonFlagged+')'+(r.logonExt?(' ext '+r.logonExt):'')+'</td><td'+(r.actFlagged?' class="hit"':'')+'>'+r.actions+' ('+r.actFlagged+')</td><td'+(r.persistFlagged?' class="hit"':'')+'>'+r.persistFlagged+'</td><td'+(r.indicHits?' class="hit"':'')+'>'+r.indicHits+'</td><td>'+r.cveFlag+'</td><td>'+r.iocHits+'</td><td><b>'+r.risk+'</b></td><td'+(/^complete/.test(fleetCompleteness(r))?'':' class="hit"')+'>'+esc(fleetCompleteness(r))+'</td></tr>'); }
   h.push('</table>');
+  if(FLEET_FAILED.length){ h.push('<h2>Not analysed</h2><p class="muted">Nothing below contributes to any count in this report. A host listed as NOT ANALYSED is a gap in the evidence, not a clean host.</p><table><tr><th>Host / file</th><th>Result</th><th>Reason</th><th>Source</th></tr>');
+    for(i=0;i<FLEET_FAILED.length;i++){ var ff=FLEET_FAILED[i]; h.push('<tr><td><b>'+esc(ff.host)+'</b></td><td'+(ff.skip?' class="muted">skipped':' class="hit">NOT ANALYSED')+'</td><td>'+esc(ff.why)+'</td><td class="mono">'+esc(ff.path)+'</td></tr>'); }
+    h.push('</table>'); }
   var groups=clusterGroups();
   h.push('<h2>Clusters (vSAN sub-cluster grouping)</h2><table><tr><th>Cluster</th><th>vSAN UUID</th><th>Hosts present</th><th>vCenter</th></tr>');
   for(i=0;i<groups.length;i++){ var g=groups[i]; h.push('<tr><td><b>'+esc(g.label)+'</b></td><td class="mono">'+esc(g.uuid||"-")+'</td><td class="mono">'+esc(g.hosts.join(", ")||"-")+'</td><td class="mono">'+esc(g.vc.join(", ")||"-")+'</td></tr>'); }
   h.push('</table>');
   var C=correlate(), key;
   h.push('<h2>Source IPs across hosts</h2><table><tr><th>Source IP</th><th># hosts</th><th>Hosts</th></tr>');
-  var ipr=[]; for(key in C.ipMap){ if(C.ipMap.hasOwnProperty(key)) ipr.push({ip:key,hosts:distinct(C.ipMap[key])}); } ipr.sort(function(a,b){return b.hosts.length-a.hosts.length;});
+  var ipr=[]; for(key in C.ipMap){ if(C.ipMap.hasOwnProperty(key)) ipr.push({ip:key.substring(1),hosts:distinct(C.ipMap[key])}); } ipr.sort(function(a,b){return b.hosts.length-a.hosts.length;});
   for(i=0;i<ipr.length;i++) h.push('<tr><td class="mono'+(ipr[i].hosts.length>1?' hit':'')+'">'+esc(ipr[i].ip)+'</td><td>'+ipr[i].hosts.length+'</td><td class="mono">'+esc(ipr[i].hosts.join(", "))+'</td></tr>');
   if(!ipr.length) h.push('<tr><td colspan="3" class="muted">none</td></tr>');
   h.push('</table>');
@@ -7993,16 +8181,20 @@ function fleetReport(){ if(!FLEET.length){ setStatus("No fleet to report.","err"
    CROSS-HOST CORRELATION (fleet drop-2) - computed from snapshots, no re-parse
    ============================================================ */
 function correlate(){
-  var ipMap={}, userMap={}, iocMap={}, indMap={}, chain=[], i, j, k;
+  /* v1.17.29: "#"-prefixed keys. Account names and IOC terms come out of the evidence, and an account called
+     "constructor" or "toString" hit the object's own inherited member - userMap[u] was a function, .hosts
+     was undefined, and the whole correlation view (and the fleet report) threw. */
+  var ipMap={}, userMap={}, iocMap={}, indMap={}, chain=[], seenC={}, i, j, k;
   for(i=0;i<FLEET.length;i++){ var r=FLEET[i];
-    for(j=0;j<(r.extIps||[]).length;j++){ var ip=r.extIps[j]; (ipMap[ip]=ipMap[ip]||[]).push(r.host); }
-    for(j=0;j<(r.users||[]).length;j++){ var u=lc(r.users[j]); if(!u) continue; if(!userMap[u]) userMap[u]={disp:r.users[j],hosts:[]}; if(arrIndex(userMap[u].hosts,r.host)<0) userMap[u].hosts.push(r.host); }
-    for(j=0;j<(r.iocList||[]).length;j++){ var io=r.iocList[j]; (iocMap[io]=iocMap[io]||[]).push(r.host); }
-    for(j=0;j<(r.indicList||[]).length;j++){ var nm=r.indicList[j]; (indMap[nm]=indMap[nm]||[]).push(r.host); }
+    for(j=0;j<(r.extIps||[]).length;j++){ var ip="#"+r.extIps[j]; (ipMap[ip]=ipMap[ip]||[]).push(r.host); }
+    for(j=0;j<(r.users||[]).length;j++){ var u=lc(r.users[j]); if(!u) continue; u="#"+u; if(!userMap[u]) userMap[u]={disp:r.users[j],hosts:[]}; if(arrIndex(userMap[u].hosts,r.host)<0) userMap[u].hosts.push(r.host); }
+    for(j=0;j<(r.iocList||[]).length;j++){ var io="#"+r.iocList[j]; (iocMap[io]=iocMap[io]||[]).push(r.host); }
+    for(j=0;j<(r.indicList||[]).length;j++){ var nm="#"+r.indicList[j]; (indMap[nm]=indMap[nm]||[]).push(r.host); }
   }
   for(i=0;i<FLEET.length;i++){ var vc=FLEET[i]; if(vc.btype!=="vcsa"||!vc.opTasks) continue;
     for(j=0;j<FLEET.length;j++){ var e=FLEET[j]; if(e.btype!=="esxi"||!e.opTasks) continue;
       for(k in vc.opTasks){ if(!vc.opTasks.hasOwnProperty(k)||!e.opTasks[k]) continue;
+        var ck="#"+k+"|"+lc(vc.host)+"|"+lc(e.host); if(seenC[ck]) continue; seenC[ck]=1;   // two captures of one host are one link
         chain.push({opID:k, vc:vc.host, method:vc.opTasks[k].method, ts:vc.opTasks[k].ts, host:e.host}); if(chain.length>=500) break; } } }
   return {ipMap:ipMap, userMap:userMap, iocMap:iocMap, indMap:indMap, chain:chain};
 }
@@ -8010,7 +8202,7 @@ function arrIndex(a,v){ for(var i=0;i<a.length;i++) if(a[i]===v) return i; retur
 function clusterGroups(){
   var g={}, order=[]; for(var i=0;i<FLEET.length;i++){ var r=FLEET[i]; var key=r.clusterUuid||("~"+r.host);
     if(!g[key]){ g[key]={label:r.clusterLabel||"standalone", uuid:r.clusterUuid, idx:(r.clusterIdx==null?-1:r.clusterIdx), hosts:[], vc:[], members:{}}; order.push(key); }
-    if(r.btype==="vcsa") g[key].vc.push(r.host); else g[key].hosts.push(r.host);
+    var gl=(r.btype==="vcsa")?g[key].vc:g[key].hosts; if(arrIndex(gl,r.host)<0) gl.push(r.host);   // two captures, one host
     for(var m=0;m<(r.clusterMembers||[]).length;m++) g[key].members[lc(r.clusterMembers[m])]=r.clusterMembers[m]; }
   var out=[]; for(var o=0;o<order.length;o++) out.push(g[order[o]]); return out;
 }
@@ -8028,7 +8220,7 @@ function renderCorrelation(){
   h+='</tbody></table></div>';
   // shared source IPs
   h+=corrPanel("Source IPs across hosts","external login source IPs; >1 host = possible lateral movement / shared attacker infra");
-  var ipRows=[]; for(key in C.ipMap){ if(C.ipMap.hasOwnProperty(key)){ var hs=distinct(C.ipMap[key]); ipRows.push({ip:key,hosts:hs}); } }
+  var ipRows=[]; for(key in C.ipMap){ if(C.ipMap.hasOwnProperty(key)){ var hs=distinct(C.ipMap[key]); ipRows.push({ip:key.substring(1),hosts:hs}); } }
   ipRows.sort(function(a,b){ return b.hosts.length-a.hosts.length; });
   if(!ipRows.length) h+='<div class="muted" style="font-size:12px">No external login source IPs recorded across the fleet.</div>';
   else { h+='<table><thead><tr><th title="A source IP seen on more than one host. The same address authenticating across hosts is the classic lateral-movement signal.">Source IP</th><th title="Source IPs seen on this many different hosts - more hosts, more lateral movement."># hosts</th><th title="Which hosts that source IP appeared on.">Hosts</th></tr></thead><tbody>';
@@ -8044,7 +8236,7 @@ function renderCorrelation(){
   h+='</div>';
   // shared IOCs
   h+=corrPanel("IOC hits across hosts","");
-  var ioRows=[]; for(key in C.iocMap){ if(C.iocMap.hasOwnProperty(key)){ ioRows.push({ioc:key,hosts:distinct(C.iocMap[key])}); } }
+  var ioRows=[]; for(key in C.iocMap){ if(C.iocMap.hasOwnProperty(key)){ ioRows.push({ioc:key.substring(1),hosts:distinct(C.iocMap[key])}); } }
   ioRows.sort(function(a,b){ return b.hosts.length-a.hosts.length; });
   if(!ioRows.length) h+='<div class="muted" style="font-size:12px">No IOC hits across the fleet (load an IOC.txt to enable).</div>';
   else { h+='<table><thead><tr><th title="An IOC term that hit on more than one host.">IOC</th><th title="This IOC hit on this many different hosts."># hosts</th><th title="Which hosts that IOC hit on.">Hosts</th></tr></thead><tbody>';
@@ -8052,7 +8244,7 @@ function renderCorrelation(){
   h+='</div>';
   // coordinated indicators
   h+=corrPanel("Coordinated indicators","the same ransomware/intrusion indicator triggered on multiple hosts (mass action)");
-  var inRows=[]; for(key in C.indMap){ if(C.indMap.hasOwnProperty(key) && C.indMap[key].length>1) inRows.push({name:key,hosts:distinct(C.indMap[key])}); }
+  var inRows=[]; for(key in C.indMap){ if(C.indMap.hasOwnProperty(key) && distinct(C.indMap[key]).length>1) inRows.push({name:key.substring(1),hosts:distinct(C.indMap[key])}); }
   inRows.sort(function(a,b){ return b.hosts.length-a.hosts.length; });
   if(!inRows.length) h+='<div class="muted" style="font-size:12px">No indicator triggered on more than one host.</div>';
   else { h+='<table><thead><tr><th title="The same intrusion/ransomware indicator triggering on multiple hosts - coordinated activity rather than a one-off.">Indicator</th><th title="This indicator triggered on this many different hosts."># hosts</th><th title="Which hosts the indicator triggered on.">Hosts</th></tr></thead><tbody>';
@@ -8067,8 +8259,7 @@ function renderCorrelation(){
   h+='</div>';
   // unified cross-host flagged-event timeline
   h+=corrPanel("Cross-host flagged-event timeline","every flagged logon/action across the fleet, merged &amp; time-ordered");
-  var tl=[]; for(i=0;i<FLEET.length;i++){ var fr=FLEET[i]; for(var t=0;t<(fr.flagged||[]).length;t++){ var f=fr.flagged[t]; tl.push({host:fr.host,cluster:fr.clusterLabel||"",when:f.when,kind:f.kind,detail:f.detail,score:f.score,ep:f.ep||0}); } }
-  tl.sort(function(a,b){ return (a.ep||0)-(b.ep||0); });
+  var tl=fleetFlagged();
   if(!tl.length) h+='<div class="muted" style="font-size:12px">No flagged events across the fleet.</div>';
   else { h+='<div class="scroll" style="max-height:40vh"><table><thead><tr><th title="Event time (UTC), merged across every host in the fleet and ordered so a cross-host sequence reads as one story.">When (UTC)</th><th title="Which host in the fleet this event came from.">Host</th><th title="That host&#39;s vSAN cluster, so you can see activity spreading within or across clusters.">Cluster</th><th title="What kind of event: a logon, or an action/command.">Kind</th><th title="Risk score for the event - only flagged (3+) events are merged into this cross-host view.">Score</th><th title="The event itself: who authenticated from where, or what ran.">Detail</th></tr></thead><tbody>';
     for(i=0;i<tl.length && i<600;i++){ var x=tl[i]; var rc=x.score>=5?"row-flag":"row-warn";
@@ -8081,10 +8272,20 @@ function renderCorrelation(){
 }
 function showCorrelation(){ if(!FLEET.length){ setStatus("Run a fleet triage first.","err"); return; }
   FLEETMODE=true; showEl("results",false); showEl("fleetCard",false); showEl("corrCard",true); renderCorrelation(); }
+/* every flagged event across the fleet, time-ordered. Overlapping captures of one host carry the same
+   events, so an identical host + time + event is one row (v1.17.29). */
+function fleetFlagged(){
+  var o=[], seen={}, i, j;
+  for(i=0;i<FLEET.length;i++){ var r=FLEET[i];
+    var mine={}; for(j=0;j<(r.flagged||[]).length;j++){ var f=r.flagged[j], k="#"+lc(r.host)+"|"+f.when+"|"+f.kind+"|"+f.detail;
+      mine[k]=(mine[k]||0)+1; if(mine[k]<=(seen[k]||0)) continue;   // repeats WITHIN a capture are real and stay
+      seen[k]=mine[k];
+      o.push({host:r.host,cluster:r.clusterLabel||"",when:f.when,kind:f.kind,detail:f.detail,score:f.score,ep:f.ep||0}); } }
+  o.sort(function(a,b){ return (a.ep||0)-(b.ep||0); }); return o;
+}
 function corrTimelineExport(){
   if(!FLEET.length){ setStatus("No fleet.","err"); return; }
-  var rows=[]; for(var i=0;i<FLEET.length;i++){ var r=FLEET[i]; for(var j=0;j<(r.flagged||[]).length;j++){ var f=r.flagged[j]; rows.push({host:r.host,cluster:r.clusterLabel||"",ep:f.ep||0,when:f.when,kind:f.kind,detail:f.detail,score:f.score}); } }
-  rows.sort(function(a,b){ return (a.ep||0)-(b.ep||0); });
+  var rows=fleetFlagged(), i;
   var out=["When_UTC,Host,Cluster,Kind,Score,Detail"];
   for(i=0;i<rows.length;i++){ var x=rows[i]; out.push([cqx(x.when),cqx(x.host),cqx(x.cluster),cqx(x.kind),cqx(x.score),cqx(x.detail)].join(",")); }
   var p=fleetBase()+"\\fleet_timeline_"+nowStamp()+".csv";
@@ -8096,7 +8297,7 @@ function corrTimelineExport(){
    ============================================================ */
 function showResults(){
   showEl("results",true); showEl("fleetCard",false); showEl("corrCard",false);
-  showEl("backRosterBtn", FLEET.length>0);   // let a drilled-in host jump back to the roster (in memory)
+  showEl("backRosterBtn", FLEET.length>0 || FLEET_FAILED.length>0);   // let a drilled-in host jump back to the roster (in memory)
   var tp=$("typepill"); tp.className="pill "+(BTYPE==="esxi"?"esxi":(BTYPE==="vcsa"?"vcsa":""));
   tp.innerHTML=typeLabel()+" bundle";
   setTab("overview");
@@ -8366,7 +8567,7 @@ function renderNetwork(){
   h+='</tbody></table></div></div>';
   $("netBody").innerHTML=h;
   var sp=$("netBody").getElementsByTagName("span");
-  for(var z=0;z<sp.length;z++){ if(sp[z].getAttribute("data-raw")){ sp[z].onclick=function(){ launchFile(this.getAttribute("data-raw")); }; } }
+  for(var z=0;z<sp.length;z++){ if(sp[z].getAttribute("data-raw")){ sp[z].onclick=function(){ openEvidence(this.getAttribute("data-raw")); }; } }
   var sel=$("envoyRows"); if(sel){ sel.onchange=function(){ ENVOY_ROWS=parseInt(this.value,10)||50; renderNetwork(); }; }
   var simp=$("envoySimple"); if(simp){ simp.onclick=function(){ ENVOY_SIMPLE=!!this.checked; renderNetwork(); }; }
   var hl=$("webHideLoop"); if(hl){ hl.onclick=function(){ WEB_HIDELOOP=!!this.checked; renderNetwork(); }; }
@@ -8787,6 +8988,16 @@ function openInExplorer(path){
   }catch(e){ setStatus("Could not open Explorer: "+e.message,"err"); }
 }
 function launchFile(path){ try{ new ActiveXObject("WScript.Shell").Run('"'+path+'"',1,false); }catch(e){ setStatus("Could not open file: "+e.message,"err"); } }
+/* v1.17.29: EVIDENCE IS NEVER HANDED TO THE SHELL. launchFile() runs a path by its file association, and a
+   member name is chosen on the captured - possibly compromised - host: an x.hta, x.js, x.bat or x.lnk in a
+   curated folder would have EXECUTED on the analyst's machine from one click on "open". Everything that
+   came out of a bundle opens in Notepad, which can only display it; a file too big for Notepad is selected
+   in Explorer instead. launchFile() stays for files this tool wrote itself (reports, the manual). */
+var NOTEPAD_MAX=64*1024*1024;
+function openEvidence(path){
+  if(fileSize(path)>NOTEPAD_MAX){ openInExplorer(path); return "folder"; }
+  try{ new ActiveXObject("WScript.Shell").Run('notepad.exe "'+path+'"',1,false); return "notepad"; }
+  catch(e){ setStatus("Could not open file: "+e.message,"err"); return ""; } }
 /* ensure a single member is extracted (toc) and return its on-disk path, or "" */
 function ensureExtracted(rel){
   if(MODE==="tree") return fileExists(ROOT+"\\"+winRel(rel))?(ROOT+"\\"+winRel(rel)):"";
@@ -8799,7 +9010,7 @@ function ensureExtractedDir(pre){
   var dst=EXDIR+"\\"+winRel(PREFIX)+"\\"+winRel(pre);
   if(folderExists(dst)) return dst;
   setStatus("Extracting "+pre+"… (a console window shows progress)","muted"); ensureDir(EXDIR);
-  runBat(['"'+batEsc(TAR)+'" -xf "'+batEsc(ARCHIVE)+'" -C "'+batEsc(EXDIR)+'" "'+batEsc(PREFIX+"/"+pre)+'/*" > "__LOG__" 2>&1'], true);
+  runBat(['"'+batEsc(TAR)+'" -xf "'+batEsc(ARCHIVE)+'" -C "'+batEsc(EXDIR)+'" "'+batEsc(tarPat(PREFIX+"/"+pre))+'/*" > "__LOG__" 2>&1'], true);
   return folderExists(dst)?dst:"";
 }
 /* returns a viewable path: decompresses .gz / .zst to a sibling in _view */
@@ -8882,10 +9093,11 @@ function onOpen(kind, rel, isDir){
       setStatus("Opened folder for "+baseName(rel),"ok"); return;
     }
     // open file
+    var how="";
     if(/\.(gz|zst)$/i.test(src)){ var vp=viewablePath(src); if(!vp){ setStatus("Could not decompress "+baseName(rel),"err"); return; }
-      if(fileSize(vp)<=1048576){ previewFile(rel, vp); } launchFile(vp); }
-    else { if(fileSize(src)<=1048576 && /\.(txt|log|conf|json|xml|sh|cfg)$/i.test(src)) previewFile(rel, src); launchFile(src); }
-    setStatus("Opened "+baseName(rel),"ok");
+      if(fileSize(vp)<=1048576){ previewFile(rel, vp); } how=openEvidence(vp); }
+    else { if(fileSize(src)<=1048576 && /\.(txt|log|conf|json|xml|sh|cfg)$/i.test(src)) previewFile(rel, src); how=openEvidence(src); }
+    if(how) setStatus(how==="folder"?(baseName(rel)+" is over "+fmtSize(NOTEPAD_MAX)+" - selected in Explorer instead of opened"):("Opened "+baseName(rel)+" in Notepad"),"ok");
   }catch(e){ setStatus("Open failed: "+e.message,"err"); }
 }
 function previewFile(rel, path){
@@ -9004,7 +9216,9 @@ function doSelfUpdate(){
        release page by hand. This is NOT equivalent to signing, and the log says so. */
     "$txt=Get-Content -LiteralPath $tmp -Raw -Encoding UTF8",
     "if($txt -notmatch 'vSphere Support Bundle Analyzer'){ throw 'downloaded file is not the analyzer (marker string absent) - refusing to install it' }",
-    "if($txt -notmatch 'APP_VERSION\\s*=\\s*\"'+SELF_LATEST+'\"'){ throw 'downloaded file does not declare version "+SELF_LATEST+" - refusing to install it' }",
+    /* v1.17.29: the version was joined with single quotes INSIDE this double-quoted JS string, so the text
+       "+SELF_LATEST+" went into the .ps1 verbatim - a PowerShell parse error, and every update failed. */
+    "if($txt -notmatch 'APP_VERSION\\s*=\\s*\""+SELF_LATEST.replace(/\./g,"\\.")+"\"'){ throw 'downloaded file does not declare version "+SELF_LATEST+" - refusing to install it' }",
     "$h=(Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLower()",
     "Write-Output ('SELFUPD_SHA256:'+$h)",
     "$bak=$t + '.bak-' + (Get-Date -Format 'yyyyMMdd_HHmmss')",
@@ -9055,7 +9269,12 @@ function init(){
      Surfacing it to the status line + log turns a "the app just vanished" report into a diagnosable
      message, and returning true stops the default handler from tearing the app down. */
   try{ window.onerror=function(msg,url,line){
-    try{ BUSY=false; $("fleetBtn").disabled=false; $("procBtn").disabled=false; }catch(eB){}
+    /* v1.17.29: a run that is still alive elsewhere (the fleet loop, or tar indexing in its own process)
+       keeps its BUSY flag and its lock - clearing them let a second run start on top of the first. Any
+       other run died with this error, so it is ended properly: callbacks invalidated, lock released. */
+    if(!FLEET_RUN && !INDEXING){
+      try{ if(BUSY || LOCK_HELD) RUNID++; BUSY=false; $("fleetBtn").disabled=false; $("procBtn").disabled=false; $("anBtn").disabled=false; }catch(eB){}
+      try{ procStop(false); }catch(eP){} }
     try{ appendLog("SCRIPT ERROR: "+msg+(line?(" (line "+line+")"):"")); }catch(eL){}
     try{ setStatus("Script error - see Show/Hide Log: "+msg,"err"); }catch(eS){}
     return true;
@@ -9107,14 +9326,15 @@ function init(){
   $("iocBtn").onclick=openIocEditor;
   $("procBtn").onclick=analyze;
   $("openDirBtn").onclick=openDir;
-  $("inPath").onkeyup=function(){ if(inTimer) window.clearTimeout(inTimer); inTimer=window.setTimeout(updateActionBtns,300); };
+  $("inPath").onkeyup=function(){ if(inTimer) window.clearTimeout(inTimer); inTimer=window.setTimeout(pathEdited,300); };
+  $("inPath").oninput=$("inPath").onkeyup;   // a mouse paste raises no key event
   $("browseBtn").onclick=function(){ $("inPick").click(); };
-  $("inPick").onchange=function(){ if(this.value){ $("inPath").value=this.value; hostGuessFrom(this.value); updateActionBtns(); } };
+  $("inPick").onchange=function(){ if(this.value){ $("inPath").value=this.value; PATH_SEEN=this.value; hostGuessFrom(this.value); updateActionBtns(); } };
   $("folderBtn").onclick=function(){
     try{ var sha=new ActiveXObject("Shell.Application");
       var fld=sha.BrowseForFolder(0,"Select an already-extracted bundle folder (or one containing the nested archive).",0x51);
       if(fld){ var p=""; try{ p=fld.Self.Path+""; }catch(e2){}
-        if(/^[a-z]:\\|^\\\\/i.test(p)){ $("inPath").value=p; hostGuessFrom(p); updateActionBtns(); }
+        if(/^[a-z]:\\|^\\\\/i.test(p)){ $("inPath").value=p; PATH_SEEN=p; hostGuessFrom(p); updateActionBtns(); }
         else if(p) setStatus("That selection has no filesystem path - pick a real folder.","err"); }
     }catch(e){ setStatus("Folder picker unavailable: "+e.message,"err"); }
   };
