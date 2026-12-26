@@ -1,0 +1,15 @@
+{
+  "name": "vsphere-supportbundle-analyzer-tests",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Regression tests for vSphere-SupportBundle-Analyzer.hta. The app itself has no dependencies and no build step.",
+  "license": "MIT",
+  "engines": { "node": "^20.19.0 || ^22.13.0 || >=24" },
+  "scripts": {
+    "test": "node tests/run.js"
+  },
+  "devDependencies": {
+    "acorn": "^8.19.2",
+    "eslint-scope": "^9.1.3"
+  }
+}
