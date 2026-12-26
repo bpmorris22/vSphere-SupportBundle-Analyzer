@@ -73,6 +73,21 @@ Command line: `mshta.exe "vSphere-SupportBundle-Analyzer.hta" "<archiveOrFolder>
 - **vCenter task&rarr;user attribution** is approximate (nearest human login) - corroborate with the Logons tab.
 - The tool updates itself: the **Update** button appears when a newer release is published, and **Instructions** fetches the latest Field Manual.
 
+## Running the tests
+
+For development only; the tool itself needs none of this. With [Node.js](https://nodejs.org) 20.19 or newer:
+
+```
+npm install
+npm test
+```
+
+The tests in `tests/` load the script straight out of the `.hta` with the Windows parts (ActiveX, the page, timers) replaced by stubs, so they run on any system. All sample data is synthetic. Two groups use real programs and are skipped when those are missing: the generated scripts run in PowerShell (set `PWSH` to its path on Linux/macOS if it is not on `PATH`), and awkward file names go through `bsdtar` (Linux/macOS only).
+
+Not covered: the HTA window itself, `cmd.exe` and real support bundles. Before a release, also open one ESXi and one vCenter bundle on Windows.
+
+When you change the version, change it in the `.hta` **and** the Field Manual - a test checks that they match.
+
 ## Part of the DFIR wrapper family
 
 A sibling of the Zimmerman-tool and UAC HTA wrappers, and the [DFIR Windows Artifact Finder](https://github.com/bpmorris22/DFIR-Windows-Artifact-Finder).

@@ -46,3 +46,6 @@ fleet_report_*.html
 *.tar
 *.vmx
 *.vmdk
+
+# test tooling
+node_modules/
