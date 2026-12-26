@@ -508,7 +508,7 @@
    MISMATCH, so a cached snapshot written by the previous build is reused verbatim - and one missing
    the new field then silently disables whatever reads it. 1.17.15 added hostMoRef / managedMorefs;
    1.17.16 adds vcServerIp / mgmtIp, which scope the MoRef join to the right vCenter. */
-var APP_VERSION = "1.17.29";
+var APP_VERSION = "1.17.30";
 var APP_NAME    = "vSphere";
 var SELF_HTA    = "vSphere-SupportBundle-Analyzer.hta";
 var SELF_REPO   = "bpmorris22/vSphere-SupportBundle-Analyzer";
@@ -531,7 +531,7 @@ var TOCSORT=null;            // TOC entries sorted by rel, for prefix ranges via
 var INVENTORY=[];            // [{cat,name,desc,rels,prefix,key,present,size,count,rel}]
 var NODE={};                 // node-config kv
 var LASTOUTDIR="", EXDIR="", NODEDIR="";
-var TAB="overview", QUERY="", CATF="", PRESONLY=false, BUSY=false, qTimer=null, inTimer=null;
+var TAB="overview", QUERY="", CATF="", PRESONLY=false, BUSY=false, qTimer=null, inTimer=null, vmTimer=null, vmEvTimer=null;
 var SORT={ inv:{k:0,d:1}, logon:{k:0,d:-1}, act:{k:0,d:-1}, time:{k:1,d:-1}, ioc:{k:0,d:1}, sess:{k:0,d:-1}, users:{k:0,d:-1} };
 var SESSIONS=[];        // paired login sessions (Logons tab "Login sessions" view)
 var SESS_VIEW=false;    // Logons tab: false=raw login events, true=paired sessions
@@ -650,7 +650,7 @@ function traceInit(kind){
     ensureDir(b);
     TRACE_PATH=b+"\\_"+kind+"-trace.txt"; TRACE_T0=new Date().getTime(); TRACE_RUN++;
     WMI_PID=-1; TRACE_MEM=true; TRACE_MEM_LAST=0; TRACE_MEM_PEAK=0; TRACE_MEM_WHY="";   // fresh sampling state per run
-    var fso=new ActiveXObject("Scripting.FileSystemObject");
+    var fso=fsObj();
     var fresh=true;
     try{ if(fso.FileExists(TRACE_PATH) && fso.GetFile(TRACE_PATH).Size<=TRACE_MAXBYTES) fresh=false; }catch(eS){}
     var f=fresh ? fso.CreateTextFile(TRACE_PATH,true,false) : fso.OpenTextFile(TRACE_PATH,8,true);
@@ -747,7 +747,7 @@ function trace(msg){
   try{
     var secs=Math.round((new Date().getTime()-TRACE_T0)/100)/10;
     var line=secs+" | "+traceMemMb()+" | "+msg;
-    var fso=new ActiveXObject("Scripting.FileSystemObject");
+    var fso=fsObj();
     var f=fso.OpenTextFile(TRACE_PATH,8,true); f.WriteLine(line); f.Close();
   }catch(e){}
 }
@@ -784,7 +784,8 @@ function appendLogFlush(){
   if(el.getAttribute("data-ph")==="1"){ el.innerHTML=""; el.setAttribute("data-ph","0"); }
   el.style.display="block";
   /* one append per flush, not one per line */
-  el.innerHTML+=LOGBUF.join("");
+  /* v1.17.30: innerHTML+= re-parses the whole log every flush; insert only the new lines */
+  var add=LOGBUF.join(""); try{ el.insertAdjacentHTML("beforeend", add); }catch(eI){ el.innerHTML+=add; }
   LOGBUF=[];
   try{ el.scrollTop=el.scrollHeight; }catch(e2){}
 }
@@ -876,7 +877,7 @@ function isNetworkPath(p){
   if(/^(onedrive|\\\\)/i.test(p)) return true;
   if(/[\\\/](OneDrive|Dropbox|Google ?Drive|Box)([\\\/]|$)/i.test(p)) return true;   // sync-root redirection
   var m=p.match(/^([A-Za-z]):/); if(!m) return false;
-  try{ var fso=new ActiveXObject("Scripting.FileSystemObject");
+  try{ var fso=fsObj();
     var d=fso.GetDrive(m[1]+":");
     /* Scripting.Drive.DriveType: 3 = Remote. IsReady guards a disconnected mapping. */
     if(Number(d.DriveType)===3) return true;
@@ -894,7 +895,7 @@ function readUtf8(path){
       var parts=[]; while(!st.EOS){ parts.push(st.ReadText(65536)); } st.Close(); return parts.join(""); }
     catch(e){ if(!/safety settings|data source/i.test(e.message||"")) throw e; FILE_IO="fso"; zoneNote(); }
   }
-  var fso=new ActiveXObject("Scripting.FileSystemObject");
+  var fso=fsObj();
   var f=fso.OpenTextFile(path,1,false,0), out=f.ReadAll(); f.Close();
   if(out.length>=3 && out.charCodeAt(0)===239 && out.charCodeAt(1)===187 && out.charCodeAt(2)===191) out=out.substring(3);
   return out;
@@ -904,9 +905,12 @@ function writeUtf8(path,text){
     try{ var st=new ActiveXObject("ADODB.Stream"); st.Type=2; st.Charset="utf-8"; st.Open(); st.WriteText(text); st.SaveToFile(path,2); st.Close(); return; }
     catch(e){ if(!/safety settings|data source/i.test(e.message||"")) throw e; FILE_IO="fso"; zoneNote(); }
   }
-  var fso=new ActiveXObject("Scripting.FileSystemObject");
+  var fso=fsObj();
   var f=fso.CreateTextFile(path,true,false); f.Write(text); f.Close();
 }
+/* v1.17.30: one FileSystemObject for the whole app; it was created afresh at every one of 50-odd call sites */
+var FS_OBJ=null;
+function fsObj(){ return FS_OBJ || (FS_OBJ=new ActiveXObject("Scripting.FileSystemObject")); }
 function uid(){ return new Date().getTime()+""+Math.floor(Math.random()*100000); }
 /* Make a string safe to sit inside a "quoted" argument in a generated .bat.
    '%' -> '%%' stops batch variable expansion. The double quote is REMOVED, not escaped, because
@@ -914,31 +918,48 @@ function uid(){ return new Date().getTime()+""+Math.floor(Math.random()*100000);
    it runs as a command (v1.17.17). tocRelBad()/tocPrefixBad() reject quoted names before they ever
    get here, so this strip is the second line of defence and should never fire on real input - if it
    does, tar simply fails to find the member, which is fail-closed and visible in the log. */
+/* v1.17.30: a path inside a PowerShell '...' literal. PowerShell also accepts the typographic single quotes as
+   string delimiters, so doubling only the ASCII one let a member name containing U+2019 end the string. */
+function psq(s){ return String(s).replace(/['\u2018\u2019\u201a\u201b]/g,"$&$&"); }
 function batEsc(s){ return String(s).replace(/%/g,"%%").replace(/"/g,""); }
 
 /* ---------- run a batch, blocking / async (family) ---------- */
+/* v1.17.30: CreateTextFile writes ANSI while cmd.exe reads a .bat in the OEM code page, so any path with an
+   accented or non-Latin character (a user profile is enough) reached tar mangled. Such a batch is written as
+   UTF-8 WITHOUT a byte-order mark - cmd would run the mark as a command - behind chcp 65001. An all-ASCII
+   batch, i.e. nearly every one, is written exactly as before. */
+function writeBat(path, lines){
+  var txt="@echo off\r\n"+lines.join("\r\n")+"\r\n", done=false;
+  if(/[^\x00-\x7f]/.test(txt) && FILE_IO==="adodb"){
+    try{ var st=new ActiveXObject("ADODB.Stream"); st.Type=2; st.Charset="utf-8"; st.Open();
+      st.WriteText("@echo off\r\nchcp 65001 >nul\r\n"+lines.join("\r\n")+"\r\n");
+      st.Position=0; st.Type=1; st.Position=3;                       // past the BOM
+      var b=new ActiveXObject("ADODB.Stream"); b.Type=1; b.Open(); st.CopyTo(b); b.SaveToFile(path,2); b.Close(); st.Close(); done=true; }
+    catch(e){ if(!/safety settings|data source/i.test(e.message||"")) throw e; }
+  }
+  if(!done){ var f=fsObj().CreateTextFile(path,true); f.Write(txt); f.Close(); }
+}
 function runBat(lines, show){
-  var fso=new ActiveXObject("Scripting.FileSystemObject"), sh=new ActiveXObject("WScript.Shell");
+  var fso=fsObj(), sh=new ActiveXObject("WScript.Shell");
   var tmp=fso.GetSpecialFolder(2)+"", stamp=uid(), bat=tmp+"\\vsb_"+stamp+".bat", logp=tmp+"\\vsb_"+stamp+".log";
-  var f=fso.CreateTextFile(bat,true); f.WriteLine("@echo off");
-  for(var i=0;i<lines.length;i++){ f.WriteLine(lines[i].replace(/__LOG__/g,logp)); } f.Close();
+  var L=[]; for(var i=0;i<lines.length;i++) L.push(lines[i].split("__LOG__").join(logp));
+  writeBat(bat, L);
   var rc=sh.Run('cmd /c ""'+bat+'""', show?1:0, true);
   var txt=""; try{ if(fso.FileExists(logp)) txt=readUtf8(logp); }catch(e){ txt="(could not read log: "+e.message+")"; }
   try{ fso.DeleteFile(bat); }catch(e2){} try{ if(fso.FileExists(logp)) fso.DeleteFile(logp); }catch(e3){}
   return { rc:rc, log:txt };
 }
 function runBatAsync(lines, show){
-  var fso=new ActiveXObject("Scripting.FileSystemObject"), sh=new ActiveXObject("WScript.Shell");
+  var fso=fsObj(), sh=new ActiveXObject("WScript.Shell");
   var tmp=fso.GetSpecialFolder(2)+"", stamp=uid();
   var bat=tmp+"\\vsb_"+stamp+".bat", logp=tmp+"\\vsb_"+stamp+".log", donep=tmp+"\\vsb_"+stamp+".done";
-  var f=fso.CreateTextFile(bat,true); f.WriteLine("@echo off");
-  for(var i=0;i<lines.length;i++){ f.WriteLine(lines[i].replace(/__LOG__/g,logp)); }
-  f.WriteLine('echo done> "'+donep+'"'); f.Close();
+  var L=[]; for(var i=0;i<lines.length;i++) L.push(lines[i].split("__LOG__").join(logp));
+  L.push('echo done> "'+donep+'"'); writeBat(bat, L);
   sh.Run('cmd /c ""'+bat+'""', show?1:0, false);
   return { bat:bat, log:logp, done:donep, elapsed:0 };
 }
 function pollDone(ctx){
-  var fso=new ActiveXObject("Scripting.FileSystemObject");
+  var fso=fsObj();
   if(fso.FileExists(ctx.done)){
     var log=""; try{ if(fso.FileExists(ctx.log)) log=readUtf8(ctx.log); }catch(e){ log="(could not read log: "+e.message+")"; }
     try{ fso.DeleteFile(ctx.bat); }catch(e1){} try{ fso.DeleteFile(ctx.done); }catch(e2){}
@@ -966,22 +987,22 @@ function killBatTree(ctx){
         for(; !kids.atEnd(); kids.moveNext()){ try{ kids.item().Terminate(); killed++; }catch(ek){} } }catch(e2){}
       try{ p.Terminate(); killed++; }catch(et){} }
   }catch(e){}
-  try{ var fso=new ActiveXObject("Scripting.FileSystemObject");
+  try{ var fso=fsObj();
     try{ fso.DeleteFile(ctx.bat); }catch(c1){} try{ fso.DeleteFile(ctx.done); }catch(c2){} try{ fso.DeleteFile(ctx.log); }catch(c3){}
   }catch(e4){}
   return killed;
 }
 
 /* ---------- fs helpers (family) ---------- */
-function fileExists(p){ try{ return new ActiveXObject("Scripting.FileSystemObject").FileExists(p); }catch(e){ return false; } }
-function fileSize(p){ try{ return new ActiveXObject("Scripting.FileSystemObject").GetFile(p).Size; }catch(e){ return -1; } }
-function folderExists(p){ try{ return new ActiveXObject("Scripting.FileSystemObject").FolderExists(p); }catch(e){ return false; } }
+function fileExists(p){ try{ return fsObj().FileExists(p); }catch(e){ return false; } }
+function fileSize(p){ try{ return fsObj().GetFile(p).Size; }catch(e){ return -1; } }
+function folderExists(p){ try{ return fsObj().FolderExists(p); }catch(e){ return false; } }
 /* v1.17.27 (R4): promote a finished temporary file into place. true only when the destination exists afterwards. */
 /* v1.17.28 (F3): rename a folder; false if the source is gone or the target already exists. */
-function moveFolder(a,b){ try{ var fso=new ActiveXObject("Scripting.FileSystemObject"); if(!fso.FolderExists(a) || fso.FolderExists(b)) return false; fso.MoveFolder(a,b); return fso.FolderExists(b); }catch(e){ return false; } }
-function moveFile(a,b){ try{ var fso=new ActiveXObject("Scripting.FileSystemObject"); if(fso.FileExists(b)) fso.DeleteFile(b,true); fso.MoveFile(a,b); return !!fso.FileExists(b); }catch(e){ return false; } }
+function moveFolder(a,b){ try{ var fso=fsObj(); if(!fso.FolderExists(a) || fso.FolderExists(b)) return false; fso.MoveFolder(a,b); return fso.FolderExists(b); }catch(e){ return false; } }
+function moveFile(a,b){ try{ var fso=fsObj(); if(fso.FileExists(b)) fso.DeleteFile(b,true); fso.MoveFile(a,b); return !!fso.FileExists(b); }catch(e){ return false; } }
 function parentDir(p){ var i=String(p).lastIndexOf("\\"); return i>=0?p.substring(0,i):p; }
-function ensureDir(p){ try{ var fso=new ActiveXObject("Scripting.FileSystemObject");
+function ensureDir(p){ try{ var fso=fsObj();
   if(!p || fso.FolderExists(p)) return fso.FolderExists(p);
   var parent=parentDir(p); if(parent && parent!==p && !fso.FolderExists(parent)) ensureDir(parent);
   fso.CreateFolder(p); return true; }catch(e){ return false; } }
@@ -991,12 +1012,12 @@ function htaFolder(){
   try{ var p=decodeURIComponent(location.pathname+"").replace(/^\//,"").replace(/\//g,"\\"); return parentDir(p); }catch(e2){}
   return "";
 }
-function fileMtime(p){ try{ return String(new ActiveXObject("Scripting.FileSystemObject").GetFile(p).DateLastModified); }catch(e){ return ""; } }
-function deleteTree(p){ try{ var fso=new ActiveXObject("Scripting.FileSystemObject"); if(fso.FolderExists(p)) fso.DeleteFolder(p,true); return true; }catch(e){ return false; } }
+function fileMtime(p){ try{ return String(fsObj().GetFile(p).DateLastModified); }catch(e){ return ""; } }
+function deleteTree(p){ try{ var fso=fsObj(); if(fso.FolderExists(p)) fso.DeleteFolder(p,true); return true; }catch(e){ return false; } }
 /* true = the file is gone (or was never there). Its own function so a caller that must FAIL CLOSED
    gets one honest boolean per artifact, instead of one try/catch spanning several deletions where a
    single failure is indistinguishable from all of them failing (v1.17.17). */
-function deleteFileIfExists(p){ try{ var fso=new ActiveXObject("Scripting.FileSystemObject");
+function deleteFileIfExists(p){ try{ var fso=fsObj();
   if(fso.FileExists(p)) fso.DeleteFile(p,true); return true; }catch(e){ return false; } }
 
 /* ---------- source-cache binding (v1.15.0) ----------
@@ -1038,7 +1059,7 @@ function treeFingerprint(root){
   var ckey=lc(String(root||""));
   if(TREESIG_CACHE && TREESIG_CACHE_KEY===ckey) return TREESIG_CACHE;
   var n=0, bytes=0, capped=false, why="", dirs=0, recs=[];
-  var fso; try{ fso=new ActiveXObject("Scripting.FileSystemObject"); }catch(e){ return {sig:"", capped:true, why:"no file-system access"}; }
+  var fso; try{ fso=fsObj(); }catch(e){ return {sig:"", capped:true, why:"no file-system access"}; }
   function stop(reason){ if(!capped){ capped=true; why=reason; } }
   function walk(dir, rel, depth){
     if(capped) return;
@@ -1097,15 +1118,17 @@ var LOCK_STALE_MS=15*60*1000, LOCK_HELD="", LOCK_TOKEN="", LOCK_LOST=false;
 function lockPath(outdir){ return String(outdir).replace(/[\\\/]+$/,"")+"\\.run.lock.d"; }
 function legacyLockPath(outdir){ return String(outdir).replace(/[\\\/]+$/,"")+"\\.run.lock"; }   // v1.17.21-v1.17.27 file lock
 function lockRecordPath(dir){ return String(dir)+"\\owner.json"; }
-function claimLockDir(dir){ try{ new ActiveXObject("Scripting.FileSystemObject").CreateFolder(dir); return true; }catch(e){ return false; } }
+function claimLockDir(dir){ try{ fsObj().CreateFolder(dir); return true; }catch(e){ return false; } }
 function readLockRecord(dir){ try{ var o=JSON.parse(readUtf8(lockRecordPath(dir))); return (o && typeof o==="object") ? o : null; }catch(e){ return null; } }
-function folderAgeMs(dir){ try{ var d=new ActiveXObject("Scripting.FileSystemObject").GetFolder(dir).DateCreated; var t=(new Date(d)).getTime(); return isNaN(t)?-1:((new Date()).getTime()-t); }catch(e){ return -1; } }
+function folderAgeMs(dir){ try{ var d=fsObj().GetFolder(dir).DateCreated; var t=(new Date(d)).getTime(); return isNaN(t)?-1:((new Date()).getTime()-t); }catch(e){ return -1; } }
 /* Use wmiSvc(), NEVER GetObject(): this HTA runs under x-ua-compatible IE=edge, where GetObject is
    undefined - the mistake that left killBatTree dead for several releases, and which the test suite
    catches. wmiSvc() is the one connect path in the app.
    Returns true (running), false (gone) or null (WMI could not answer - v1.17.27). */
 function pidAlive(pid){
-  var n=parseInt(pid,10)||0; if(!n) return false;
+  /* v1.17.30: pid 0 is what lockRecord() writes when WMI could not name this process. That is "unknown", not
+     "gone": answering false let a second instance take over a lock whose owner was still running. */
+  var n=parseInt(pid,10)||0; if(!n) return null;
   try{ wmiSvc();
     var e=new Enumerator(WMI_SVC.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE ProcessId="+n));
     return !e.atEnd();
@@ -1287,8 +1310,8 @@ function ensureZstd(){
   var td=toolsDir(); if(!td){ setStatus("Can't locate the app folder to cache zstd.exe.","err"); return false; }
   ensureDir(td);
   setStatus("Downloading zstd.exe from GitHub…","muted"); appendLog("Fetching latest facebook/zstd win64 release → "+td+"\\zstd.exe");
-  var fso=new ActiveXObject("Scripting.FileSystemObject"), tmp=fso.GetSpecialFolder(2)+"", ps1=tmp+"\\zstdget_"+uid()+".ps1";
-  var tdq=td.replace(/'/g,"''");
+  var fso=fsObj(), tmp=fso.GetSpecialFolder(2)+"", ps1=tmp+"\\zstdget_"+uid()+".ps1";
+  var tdq=psq(td);
   var L=[
     "$ErrorActionPreference='Stop'",
     "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12",
@@ -1364,7 +1387,7 @@ function guessHost(p){
 }
 function defaultOutDir(){
   var h=sanitHost($("hostName").value); if(!h) return "";
-  var base=htaFolder(); if(!base){ try{ base=new ActiveXObject("Scripting.FileSystemObject").GetSpecialFolder(2)+""; }catch(e){ return ""; } }
+  var base=htaFolder(); if(!base){ try{ base=fsObj().GetSpecialFolder(2)+""; }catch(e){ return ""; } }
   return base+"\\_Processed\\"+h+"\\"+APP_NAME;
 }
 function syncOutDir(){ if(OUT_TOUCHED) return; var d=defaultOutDir(); if(d) $("outDir").value=d; }
@@ -1535,7 +1558,7 @@ var SNIFF_FULL_MAX=64*1024*1024;
    them. That is fine here - every marker that actually decides anything (iso9660 "CD001", the
    all-zero "empty" test, "ustar", "@PaxHeader", "PK") is ASCII. */
 function fileHeadBounded(path, n){
-  try{ var fso=new ActiveXObject("Scripting.FileSystemObject");
+  try{ var fso=fsObj();
     var f=fso.OpenTextFile(path,1,false,0); var s=f.Read(n); f.Close(); return String(s);
   }catch(e){ return ""; }
 }
@@ -1580,13 +1603,13 @@ function isoVolumeLabel(path){
 function looksLikeRoot(dir){ return folderExists(dir) && fileExists(dir+"\\README") && (folderExists(dir+"\\commands")||folderExists(dir+"\\var")||folderExists(dir+"\\etc")); }
 function findTreeRoot(dir){
   if(looksLikeRoot(dir)) return dir;
-  try{ var fso=new ActiveXObject("Scripting.FileSystemObject"); var e=new Enumerator(fso.GetFolder(dir).SubFolders);
+  try{ var fso=fsObj(); var e=new Enumerator(fso.GetFolder(dir).SubFolders);
     for(; !e.atEnd(); e.moveNext()){ var sf=e.item().Path+""; if(looksLikeRoot(sf)) return sf; } }catch(er){}
   return "";
 }
 /* largest archive file in dir (or one level down) - the nested bundle archive */
 function findInnerArchive(dir){
-  var best="", bestSz=-1; var fso=new ActiveXObject("Scripting.FileSystemObject");
+  var best="", bestSz=-1; var fso=fsObj();
   function scan(fo){ try{ var e=new Enumerator(fo.Files); for(; !e.atEnd(); e.moveNext()){ var f=e.item();
     if(isArchive(f.Name+"") && f.Size>bestSz){ best=f.Path+""; bestSz=f.Size; } } }catch(x){} }
   try{ scan(fso.GetFolder(dir));
@@ -1704,7 +1727,7 @@ function readToc(archive, input){
   var rid=RUNID;   // stale-run guard: results landing after another Analyze started are discarded
   var cached=tryTocCache(archive);
   if(cached){ appendLog("Using cached index (toc.tsv) for "+baseName(archive)); parseTocTsv(cached); BUSY=false; $("procBtn").disabled=false; finishToc(input); return; }
-  var fso=new ActiveXObject("Scripting.FileSystemObject"), tmp=fso.GetSpecialFolder(2)+"", raw=tmp+"\\vsbtoc_"+uid()+".txt";
+  var fso=fsObj(), tmp=fso.GetSpecialFolder(2)+"", raw=tmp+"\\vsbtoc_"+uid()+".txt";
   appendLog("Indexing bundle (bsdtar -tvf) - this reads the whole archive once and is cached.\n  "+archive);
   setStatus("Indexing bundle… a console window shows progress.","muted");
   var lines=[ '"'+batEsc(TAR)+'" -tvf "'+batEsc(archive)+'" > "'+batEsc(raw)+'" 2>"__LOG__"', 'echo TAR_EXIT:%errorlevel% >> "__LOG__"' ];
@@ -2015,7 +2038,7 @@ function firstPatternFile(pre, patSrc){
   if(MODE==="toc"){ var kids=tocChildren(pre);        // direct children only, straight off the index
     for(var i=0;i<kids.length;i++){ if(!re.test(kids[i].name)) continue;
       if(!best||kids[i].size>best.size) best={rel:kids[i].rel, size:kids[i].size}; } }
-  else { var dir=ROOT+"\\"+winRel(pre); if(folderExists(dir)){ var fso=new ActiveXObject("Scripting.FileSystemObject");
+  else { var dir=ROOT+"\\"+winRel(pre); if(folderExists(dir)){ var fso=fsObj();
       try{ var e=new Enumerator(fso.GetFolder(dir).Files); for(; !e.atEnd(); e.moveNext()){ var f=e.item();
         if(!re.test(f.Name+"")) continue; if(!best||f.Size>best.size) best={rel:pre+(f.Name+""), size:f.Size}; } }catch(x){} } }
   return best;
@@ -2035,7 +2058,7 @@ var TREECOUNT_MAXDEPTH=40, TREECOUNT_BUDGET=200000;
    recursive walker in this file must carry all three guards - depth cap, node budget and
    reparse-point skip - because an extracted tree can contain junctions that self-reference. */
 var WALK_MAXDEPTH=12, WALK_BUDGET=40000;
-function treeCount(dir){ var fso=new ActiveXObject("Scripting.FileSystemObject"), budget={n:0};
+function treeCount(dir){ var fso=fsObj(), budget={n:0};
   function rec(d, depth){ var size=0, count=0;
     if(depth>TREECOUNT_MAXDEPTH || budget.n>TREECOUNT_BUDGET) return {size:0,count:0};
     var fo; try{ fo=fso.GetFolder(d); }catch(x){ return {size:0,count:0}; }
@@ -2074,7 +2097,7 @@ function extractMembersToc(rels){    // batch-extract members into EXDIR (recrea
      set) would blow the cmd.exe command-line limit. Plain FSO write, NO BOM - bsdtar would treat
      a BOM as part of the first filename. Console shown for multi-file batches so a long pass has
      visible progress; single on-demand extracts stay hidden as before. */
-  var fso=new ActiveXObject("Scripting.FileSystemObject"), lst=(fso.GetSpecialFolder(2)+"")+"\\vsbx_"+uid()+".lst";
+  var fso=fsObj(), lst=(fso.GetSpecialFolder(2)+"")+"\\vsbx_"+uid()+".lst";
   var lf=fso.CreateTextFile(lst,true,false); for(var i=0;i<rels.length;i++){ lf.Write(tarPat(PREFIX+"/"+rels[i])+"\n"); } lf.Close();
   runBat(['"'+batEsc(TAR)+'" -xf "'+batEsc(ARCHIVE)+'" -C "'+batEsc(EXDIR)+'" -T "'+batEsc(lst)+'" > "__LOG__" 2>&1'], rels.length>1);
   try{ fso.DeleteFile(lst); }catch(e){}
@@ -2142,7 +2165,7 @@ function analysisRels(){
     add(resolveLog(["var/log/vmware/messages","var/log/messages"]));                      // IOC sweep
     add(resolveLog(["var/log/audit/sso-events/audit_events.log"]));                       // parseSsoAudit
     addAll(vpxdSelectedRels());                                                           // parseActions/sessions/host chain (full rotation set, v1.15.0)
-    var rots=auditRotations(); if(rots.length){ if(DEEPROT) addAll(rots); else add(rots[rots.length-1]); }   // parseAuditd
+    var rots=auditRotations(); if(rots.length) addAll(auditSelected());   // parseAuditd
     add(envoyFrontLog());                                                                 // parseEnvoy (web access)
     addAll(["etc/hosts","etc/rsyslog.conf","etc/crontab","etc/ntp.conf","etc/resolv.conf",
       "etc/applmgmt/appliance/patching_backup_config.json","var/log/vmware/applmgmt/backupSchedulerCron.log",
@@ -2814,7 +2837,7 @@ function readCappedText(path, cap){
       var t=st.ReadText(cap); st.Close(); return t; }
     catch(e){ if(/safety settings|data source/i.test(e.message||"")){ FILE_IO="fso"; zoneNote(); } }
   }
-  try{ var fso=new ActiveXObject("Scripting.FileSystemObject"); var f=fso.OpenTextFile(path,1,false,0); var out=f.Read(cap); f.Close();
+  try{ var fso=fsObj(); var f=fso.OpenTextFile(path,1,false,0); var out=f.Read(cap); f.Close();
     if(sz>cap){ CAPPED_ANSI++; if(CAPPED_ANSI_FILES.length<12) CAPPED_ANSI_FILES.push(baseName(path)+" ("+fmtSize(sz)+")"); }
     return out; }catch(e2){ return ""; }
 }
@@ -2899,7 +2922,7 @@ function logLinesRot(rel, force){
    fighting. Correct ASCII beats an OOM, so the read stays as-is and logLines() states it in the
    truncation banner. */
 function readTailText(path, cap){
-  try{ var fso=new ActiveXObject("Scripting.FileSystemObject"); var sz=0; try{ sz=fso.GetFile(path).Size; }catch(es){}
+  try{ var fso=fsObj(); var sz=0; try{ sz=fso.GetFile(path).Size; }catch(es){}
     var f=fso.OpenTextFile(path,1,false,0); if(sz>cap){ try{ f.Skip(sz-cap); }catch(e2){} }
     var t=""; try{ t=f.ReadAll(); }catch(e3){ t=""; } f.Close(); return t;
   }catch(e){ appendLog("  tail read failed for "+baseName(path)+": "+(e&&e.message?e.message:e)+" - only the head of this log was read."); return ""; }
@@ -3083,7 +3106,13 @@ function isoShort(iso){
   var m=s.match(/(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/); return m?(m[1]+" "+m[2]):s; }
 function epDay(ep){ if(!ep) return 0; var d=new Date(ep*1000); function p(x){return x<10?("0"+x):x;} return Number(d.getUTCFullYear()+""+p(d.getUTCMonth()+1)+p(d.getUTCDate())); }
 function dayNum(s){ var m=String(s).match(/(\d{4})-(\d{1,2})-(\d{1,2})/); if(!m) return 0; function p(x){x=String(x);return x.length<2?("0"+x):x;} return Number(m[1]+p(m[2])+p(m[3])); }
-function inWin(ep){ if(!(DFROM||DTO)) return true; var d=epDay(ep); if(DFROM&&d<DFROM) return false; if(DTO&&d>DTO) return false; return true; }
+/* v1.17.30: the window's two bounds are turned into epoch seconds once, not every row into a date */
+var WIN_KEY="", WIN_LO=0, WIN_HI=0;
+function dayStartEp(n){ return Date.UTC(Math.floor(n/10000), Math.floor(n/100)%100-1, n%100)/1000; }
+function inWin(ep){ if(!(DFROM||DTO)) return true;
+  if(!ep) return !DFROM;                        // no timestamp: outside any window that has a start
+  var k=DFROM+"|"+DTO; if(k!==WIN_KEY){ WIN_KEY=k; WIN_LO=DFROM?dayStartEp(DFROM):0; WIN_HI=DTO?dayStartEp(DTO)+86400:0; }
+  return !((DFROM && ep<WIN_LO) || (DTO && ep>=WIN_HI)); }
 /* Is this a real calendar date? dayNum() only pattern-matches digits, so it happily returns a number
    for an impossible day-of-month or a month past twelve (v1.17.17, VS-014). */
 function validDayStr(s){ s=trimStr(String(s||"")); if(!s) return true;      // empty = no bound, legitimate
@@ -3141,9 +3170,9 @@ function iocInferType(v){
 function iocCompile(v,t){
   var e=iocRegexEsc(v);
   try{
-    if(t==="ip")     return new RegExp("(^|[^0-9.])"+e+"([^0-9.]|$)");
+    if(t==="ip")     return new RegExp("(^|[^0-9.])"+e+"([^0-9.]|\\.(?![0-9])|$)");        // v1.17.30: a full stop ending the sentence is a boundary too
     if(t==="hash")   return new RegExp("(^|[^0-9a-f])"+e+"([^0-9a-f]|$)");
-    if(t==="domain") return new RegExp("(^|[^a-z0-9-])"+e+"([^a-z0-9.-]|$)");   // left allows subdomain dot; right stops evil.com hitting evil.com.au
+    if(t==="domain") return new RegExp("(^|[^a-z0-9-])"+e+"([^a-z0-9.-]|\\.(?![a-z0-9-])|$)");   // left allows subdomain dot; right stops evil.com hitting evil.com.au
   }catch(eR){}
   return null;
 }
@@ -3172,12 +3201,16 @@ function iocMatchRaw(raw){
   if(IOC_ANY_I && !IOC_ANY_I.test(raw)) return null;
   return iocMatchLine(lc(raw));
 }
+var IOC_READ_ERR=false;      // the last IOC.csv read failed: keep the terms already loaded
 function loadToolkitIoc(){
   try{
     var base=htaFolder(); if(!base) return;
     var rows=[], src="";
     if(fileExists(base+"\\IOC.csv")){ var arr=iocLoadCsv(); for(var i=0;i<arr.length;i++) rows.push({v:arr[i].v, t:arr[i].t}); src="IOC.csv (typed)"; }
     else if(fileExists(base+"\\IOC.txt")){ var terms=parseTerms(readUtf8(base+"\\IOC.txt")); for(var j=0;j<terms.length;j++) rows.push({v:terms[j], t:"keyword"}); src="IOC.txt"; }
+    /* v1.17.30: a list the operator has emptied must stop matching. The old terms stayed armed until restart. */
+    else if(IOCS.length){ iocBuildMatchers([]); appendLog("IOC list removed - no IOC terms are active."); }
+    if(src && !rows.length && !IOC_READ_ERR && IOCS.length){ iocBuildMatchers([]); appendLog(src+" is empty - no IOC terms are active."); }
     if(rows.length){ iocBuildMatchers(rows); appendLog("Loaded "+IOCS.length+" IOC term(s) from "+src+" - boundary-aware matching for ip/hash/domain terms."); }
   }catch(e){}
 }
@@ -3216,8 +3249,9 @@ function iocIsIpv4(v){ if(!/^\d{1,3}(\.\d{1,3}){3}$/.test(v)) return false;
 function iocNormType(t){ t=trimStr(String(t==null?"":t)).toLowerCase();
   for(var i=0;i<IOC_TYPES.length;i++){ if(IOC_TYPES[i]===t) return t; } return "keyword"; }
 function iocLoadCsv(){
+  IOC_READ_ERR=false;
   var arr=[], p=iocCsvPath(); if(!p||!fileExists(p)) return arr;
-  var raw; try{ raw=iocParseCSV(readUtf8(p)); }catch(e){ return arr; }
+  var raw; try{ raw=iocParseCSV(readUtf8(p)); }catch(e){ IOC_READ_ERR=true; return arr; }
   if(!raw||!raw.length) return arr;
   var start=0, h=raw[0]; if(h&&h.length&&trimStr(h[0]).toLowerCase()==="value") start=1;
   for(var i=start;i<raw.length;i++){ var rw=raw[i]; var v=trimStr(rw[0]!=null?rw[0]:""); if(v==="") continue;
@@ -3619,12 +3653,14 @@ function bfAnalyze(){
     if(!pairs[k]) pairs[k]={ip:r.ip,user:r.user,rows:[]}; pairs[k].rows.push(r); }
   for(var pk in pairs){ if(!pairs.hasOwnProperty(pk)) continue; var p=pairs[pk];
     var need=(p.ip && !ipIsLocal(p.ip)) ? BF_FAILS_EXT : BF_FAILS;
-    var best=0, bestAt=null, s=0;
+    /* v1.17.30: only rows inside a window that REACHES the threshold are tagged. Every row of the pair used to
+       be, so one mistyped password months after a burst was scored as part of it. */
+    var best=0, bestAt=null, s=0, mk=0;
     for(i=0;i<p.rows.length;i++){ while(p.rows[i].epoch-p.rows[s].epoch>BF_WIN) s++;
-      var n=i-s+1; if(n>best){ best=n; bestAt=p.rows[s]; } }
+      var n=i-s+1; if(n>best){ best=n; bestAt=p.rows[s]; }
+      if(n>=need){ if(mk<s) mk=s; for(;mk<=i;mk++) p.rows[mk].bf="burst"; } }
     if(best>res.worstBurst) res.worstBurst=best;
-    if(best>=need){ res.bursts.push({ip:p.ip,user:p.user,n:best,when:bestAt?bestAt.when:"",ext:!!(p.ip&&!ipIsLocal(p.ip))});
-      for(i=0;i<p.rows.length;i++){ p.rows[i].bf="burst"; } } }
+    if(best>=need){ res.bursts.push({ip:p.ip,user:p.user,n:best,when:bestAt?bestAt.when:"",ext:!!(p.ip&&!ipIsLocal(p.ip))}); } }
 
   /* SPRAY: one ip, many DISTINCT users in a window.
      Sliding window with a per-user occurrence count, so each row is entered and left exactly once.
@@ -3638,7 +3674,7 @@ function bfAnalyze(){
   for(i=0;i<fails.length;i++){ r=fails[i]; if(!r.ip) continue; var ik="#"+lc(r.ip);
     if(!ips[ik]) ips[ik]={ip:r.ip,rows:[]}; ips[ik].rows.push(r); }
   for(var ik2 in ips){ if(!ips.hasOwnProperty(ik2)) continue; var q=ips[ik2];
-    var bestU=0, atU=null, cnt={}, distinct=0, s2=0;
+    var bestU=0, atU=null, cnt={}, distinct=0, s2=0, mk2=0;
     for(i=0;i<q.rows.length;i++){
       var uk="#"+lc(q.rows[i].user||"?");
       if(cnt[uk]) cnt[uk]++; else { cnt[uk]=1; distinct++; }
@@ -3646,14 +3682,17 @@ function bfAnalyze(){
         var ok2="#"+lc(q.rows[s2].user||"?");
         if(--cnt[ok2]===0){ delete cnt[ok2]; distinct--; }
         s2++; }
+      if(distinct>=BF_SPRAY_USERS){ if(mk2<s2) mk2=s2; for(;mk2<=i;mk2++) q.rows[mk2].bf=q.rows[mk2].bf||"spray"; }   // v1.17.30: window members only
       if(distinct>bestU){ bestU=distinct; atU=q.rows[s2]; } }
     if(bestU>res.worstSpray) res.worstSpray=bestU;
-    if(bestU>=BF_SPRAY_USERS){ res.sprays.push({ip:q.ip,users:bestU,when:atU?atU.when:"",ext:!!(q.ip&&!ipIsLocal(q.ip))});
-      for(i=0;i<q.rows.length;i++){ q.rows[i].bf=q.rows[i].bf||"spray"; } } }
+    if(bestU>=BF_SPRAY_USERS){ res.sprays.push({ip:q.ip,users:bestU,when:atU?atU.when:"",ext:!!(q.ip&&!ipIsLocal(q.ip))}); } }
 
   /* BREACH: a flagged ip then succeeds shortly after - guessing that worked.
      oks and each IP's failure list are both epoch-sorted, so one advancing pointer per IP replaces
-     the old "rescan every failure for every success" (O(oks x fails)). */
+     the old "rescan every failure for every success" (O(oks x fails)).
+     v1.17.30: the failure just before the success must itself be a burst/spray member. An address that once
+     ran a burst used to stay "hot" for the whole log, so one typo followed by a normal login months later
+     was reported as a successful break-in. */
   var hot={}; for(i=0;i<res.bursts.length;i++) hot["#"+lc(res.bursts[i].ip||"?")]=1;
   for(i=0;i<res.sprays.length;i++) hot["#"+lc(res.sprays[i].ip||"?")]=1;
   var ptr={};
@@ -3661,7 +3700,8 @@ function bfAnalyze(){
     var frows=(ips[hk]||{rows:[]}).rows, p=ptr[hk]||0;
     while(p<frows.length && frows[p].epoch < o.epoch-BF_WIN) p++;   // drop failures older than the window
     ptr[hk]=p;
-    if(p<frows.length && frows[p].epoch<=o.epoch){ res.breaches.push({ip:o.ip,user:o.user,when:o.when}); o.bf="breach"; } }
+    var w=p; while(w<frows.length && frows[w].epoch<=o.epoch && !frows[w].bf) w++;
+    if(w<frows.length && frows[w].epoch<=o.epoch){ res.breaches.push({ip:o.ip,user:o.user,when:o.when}); o.bf="breach"; } }
   return res;
 }
 /* apply the cluster verdict to the member rows: only rows that are PART of a real burst/spray get
@@ -3855,22 +3895,55 @@ function parseSsoAudit(){
    Very noisy (routine VMware automation every ~30s) - routine paths are filtered and identical
    commands deduped, so only genuinely unusual execs survive. ---- */
 var AUDIT_ROUTINE=/vmware|sudo_py_vmw|createDBRole|createcertificate|\/usr\/lib\/vmware|vmafd|vmdir|vpxd|likewise|\/opt\/vmware|observability|lastlog|python3?(\.\d+)?$|logrotate|systemctl|vami|applmgmt/i;
+/* v1.17.30: oldest first, the LIVE audit.log last. Archive mode used to skip the live file altogether, and in an
+   extracted tree it sorted FIRST, so by default neither mode read the newest records. Numbered rotations
+   (audit.log.1 newest) run the other way to date/epoch-suffixed ones. */
 function auditRotations(){
-  var out=[], i, re=/^audit\.log[.\-]/i;
-  if(MODE==="toc"){ var kids=tocChildren("var/log/audit"); for(i=0;i<kids.length;i++){ if(re.test(kids[i].name)) out.push(kids[i].rel); } }
-  else { var names=listUnder("var/log/audit/", /^audit\.log/i); for(i=0;i<names.length;i++) out.push("var/log/audit/"+names[i]); }
-  out.sort(); return out;   // epoch-suffixed -> lexical sort = chronological
+  var names=listUnder("var/log/audit/", /^audit\.log([.\-].*)?$/i), a=[], out=[], i;
+  for(i=0;i<names.length;i++){ var m=names[i].match(/^audit\.log(?:[.\-](\d+))?/i), n=(m&&m[1])?Number(m[1]):NaN;
+    var live=/^audit\.log(\.(gz|zst))?$/i.test(names[i]);
+    a.push({nm:names[i], g:live?2:((!isNaN(n)&&n<10000)?1:0), k:isNaN(n)?0:(n<10000?-n:n)}); }
+  a.sort(function(x,y){ return (x.g-y.g)||(x.k-y.k)||(x.nm<y.nm?-1:(x.nm>y.nm?1:0)); });
+  for(i=0;i<a.length;i++) out.push("var/log/audit/"+a[i].nm);
+  return out;
+}
+/* default run: the live log plus the newest rotation; deep scan: everything */
+function auditSelected(){ var r=auditRotations(); return DEEPROT ? r : r.slice(-2); }
+/* auditd writes an argument in quotes when it is plain, as bare HEX when it holds a space, a quote or a
+   non-ASCII character - exactly the arguments worth reading ("bash -c '...'") - and splits a very long one
+   into a2[0]=, a2[1]=. Only the quoted form used to be read, so those commands lost their payload. */
+function auditHex(h){
+  var b=[], i, s=""; for(i=0;i+1<h.length;i+=2) b.push(parseInt(h.substr(i,2),16));
+  for(i=0;i<b.length;i++) if(b[i]<32) b[i]=32;                      // NUL separators, newlines inside a script
+  for(i=0;i<b.length;i++) s+=(b[i]===32)?" ":("%"+(b[i]<16?"0":"")+b[i].toString(16));
+  try{ return decodeURIComponent(s.replace(/ /g,"%20")); }
+  catch(e){ s=""; for(i=0;i<b.length;i++) s+=String.fromCharCode(b[i]); return s; }
+}
+function auditArgs(ln){
+  var out=[], m, last="", hex="", re=/\ba(\d+)(\[\d+\])?=(?:"((?:[^"\\]|\\.)*)"|([0-9A-Fa-f]+)(?=\s|$)|(\S+))/g;
+  function flush(){ if(hex){ out.push(auditHex(hex)); out.hex=true; hex=""; } last=""; }
+  while((m=re.exec(ln))){
+    var part=!!m[2], isHex=(m[4]!=null && m[4]!=="" && m[4].length%2===0);
+    if(part && isHex){ if(last!==m[1]) flush(); last=m[1]; hex+=m[4]; continue; }   // join the pieces before decoding: a split can fall inside a character
+    if(part && m[3] && last===m[1] && !hex){ out[out.length-1]+=m[3]; continue; }
+    flush(); if(part) last=m[1];
+    if(m[3]) out.push(m[3]);
+    else if(isHex){ out.push(auditHex(m[4])); out.hex=true; }
+    else if(m[4]) out.push(m[4]);
+    else if(m[5] && m[5]!=="(null)") out.push(m[5]);
+  }
+  flush(); return out;
 }
 function parseAuditd(){
   var rots=auditRotations(); if(!rots.length) return;
-  var files = DEEPROT ? rots : [rots[rots.length-1]];   // newest rotation by default; all with deep-scan
+  var files = auditSelected();
   var seen={}, n=0, scanned=0, i, f, acts=[];
   for(f=0;f<files.length;f++){ var lines=logLines(files[f]);
     for(i=0;i<lines.length;i++){ var ln=lines[i]; if(ln.indexOf("type=EXECVE")<0) continue; scanned++;
       var tm=ln.match(/audit\((\d+)\.\d+:/); var ep=tm?parseInt(tm[1],10):0;
-      var args=[], am, are=/a\d+="((?:[^"\\]|\\.)*)"/g; while((am=are.exec(ln))) args.push(am[1]);
+      var args=auditArgs(ln);
       if(!args.length) continue; var cmd=args.join(" ");
-      if(AUDIT_ROUTINE.test(cmd)) continue;                 // routine appliance automation
+      if(AUDIT_ROUTINE.test(cmd) && !(args.hex && SUS_PROC.test(cmd))) continue;   // routine appliance automation (a decoded payload with an attacker-tool pattern stays)
       var key="#"+cmd; if(seen[key]){ seen[key]++; continue; } seen[key]=1;
       acts.push(mkAct(ep, isoFromEpoch(ep), "appliance", cmd, "auditd", "appliance command (auditd)")); }
   }
@@ -4046,9 +4119,10 @@ var ACT_METHOD=/(_Task\b|SessionManager\.(login|logout|loginBy)|setEntityPermiss
    hours earlier. Beyond ATTR_MAXGAP the actor is reported unknown instead of guessed. Session-ID
    correlation (sessUserMap) is tried FIRST by the callers; this is only the disclosed fallback. */
 var ATTR_MAXGAP=12*3600;
-function nearestBefore(arr,ep){ var best="",bep=0; for(var i=0;i<arr.length;i++){ if(arr[i].ep<=ep){ best=arr[i].user; bep=arr[i].ep; } else break; }
-  if(best && (ep-bep)>ATTR_MAXGAP) return "";
-  return best; }
+function nearestBefore(arr,ep){   // arr is sorted by ep; v1.17.30: binary search - this runs once per task line
+  var lo=0, hi=arr.length; while(lo<hi){ var m=(lo+hi)>>1; if(arr[m].ep<=ep) lo=m+1; else hi=m; }
+  if(!lo) return ""; var b=arr[lo-1];
+  return (ep-b.ep)>ATTR_MAXGAP ? "" : (b.user||""); }
 /* vpxd session GUID -> authenticated user, built from the SessionManager pairing (sessFromVpxd).
    A task line carrying session[<guid>] can then be attributed EXACTLY, not by time proximity. */
 function sessUserMap(){
@@ -4160,7 +4234,7 @@ function pamFlagOf(line){
 function sshKeyFiles(){   // ESXi per-user authorized_keys members: etc/ssh/keys-<user>/authorized_keys
   var out=[], re=/^etc\/ssh\/keys-([^\/]+)\/authorized_keys$/i, i, m;
   if(MODE==="toc"){ var r=tocRange("etc/ssh/"); for(i=r.lo;i<r.hi;i++){ m=r.a[i].rel.match(re); if(m) out.push({rel:r.a[i].rel, user:m[1]}); } }
-  else { try{ var fso=new ActiveXObject("Scripting.FileSystemObject"), base=ROOT+"\\etc\\ssh";
+  else { try{ var fso=fsObj(), base=ROOT+"\\etc\\ssh";
       if(fso.FolderExists(base)){ var e=new Enumerator(fso.GetFolder(base).SubFolders);
         for(; !e.atEnd(); e.moveNext()){ var nm=e.item().Name+""; var mm=nm.match(/^keys-(.+)$/i);
           if(mm && fileExists(e.item().Path+"\\authorized_keys")) out.push({rel:"etc/ssh/"+nm+"/authorized_keys", user:mm[1]}); } } }catch(eK){} }
@@ -4328,7 +4402,7 @@ function runAnalysis(){
     if(LOCK_LOST){ ANALYSIS_ERRS.push(name+" (skipped - output folder lock lost)"); trace("stage "+name+" SKIPPED - lock lost"); return; }   // v1.17.28 (F3)
     safeStep(name, fn); gcNow(); }
   window.setTimeout(function(){
-    astep("maint", parseMaint); astep("logons", parseLogons); astep("bruteforce", bfApply); $("anStatus").innerHTML="Parsed logons ("+nf(LOGON.length)+")… actions…";
+    astep("decompress", warmViews); astep("maint", parseMaint); astep("logons", parseLogons); astep("bruteforce", bfApply); $("anStatus").innerHTML="Parsed logons ("+nf(LOGON.length)+")… actions…";
     window.setTimeout(function(){ try{
       astep("actions", parseActions); astep("timeline", buildTimeline); astep("ioc", sweepIocs);
       astep("ransom", ransomScan);   // must precede indicators: srcState() asks it whether a missing log was encrypted
@@ -4425,7 +4499,7 @@ function ransomFileScan(){
   var hits=[], i;
   if(MODE==="toc"){ for(i=0;i<TOC.length;i++){ var r=TOC[i].rel; if(!/vmfs\/volumes\//i.test(r)) continue;
     if(RANSOM_FILE.test(baseName(r))){ hits.push(r); if(hits.length>60) break; } } }
-  else if(ROOT){ try{ var fso=new ActiveXObject("Scripting.FileSystemObject"); var dv=ROOT+"\\vmfs\\volumes";
+  else if(ROOT){ try{ var fso=fsObj(); var dv=ROOT+"\\vmfs\\volumes";
     if(fso.FolderExists(dv)){ var budget={n:0}; (function walk(d,dep){ if(dep>8||budget.n>40000||hits.length>60) return; var fo; try{fo=fso.GetFolder(d);}catch(e){return;}
       try{ var e=new Enumerator(fo.Files); for(;!e.atEnd();e.moveNext()){ budget.n++; if(RANSOM_FILE.test(e.item().Name+"")) hits.push((e.item().Path+"")); } }catch(e1){}
       try{ var s=new Enumerator(fo.SubFolders); for(;!s.atEnd();s.moveNext()){ var sub=s.item();
@@ -4464,7 +4538,7 @@ function dirFiles(relDir){
     for(i=0;i<kids.length;i++) out.push({rel:kids[i].rel, name:kids[i].name, size:kids[i].size});
     return out; }
   if(!ROOT) return out;
-  try{ var fso=new ActiveXObject("Scripting.FileSystemObject"), d=ROOT+"\\"+winRel(relDir);
+  try{ var fso=fsObj(), d=ROOT+"\\"+winRel(relDir);
     if(!fso.FolderExists(d)) return out;
     var e=new Enumerator(fso.GetFolder(d).Files);
     for(;!e.atEnd();e.moveNext()){ var f=e.item(); out.push({rel:pre+(f.Name+""), name:f.Name+"", size:f.Size}); }
@@ -4816,7 +4890,7 @@ function nvdFixFor(v, line, up){
         var lt=String(row.lessThan||row.lessThanOrEqual||"");
         var mb=lt.match(/-(\d{6,9})\s*$/);                        // trailing "-<build>" on the release tag
         var mu=lt.match(/U(\d+)/i);                               // which update train this row fixes
-        cand.push({build:mb?parseInt(mb[1],10):0, label:lt, up:mu?parseInt(mu[1],10):-1});
+        cand.push({build:mb?parseInt(mb[1],10):0, label:lt, up:mu?parseInt(mu[1],10):-1, incl:!row.lessThan && !!row.lessThanOrEqual});
         out.rows++;
       } } }
   if(!cand.length) return out;
@@ -4824,7 +4898,7 @@ function nvdFixFor(v, line, up){
   for(i2=0;i2<cand.length;i2++) if(cand[i2].up===up){ pick=cand[i2]; break; }   // exact train
   if(!pick){ for(i2=0;i2<cand.length;i2++) if(cand[i2].build && (!pick||cand[i2].build>pick.build)) pick=cand[i2]; }  // else the highest known fix (conservative)
   if(!pick) pick=cand[0];
-  out.build=pick.build; out.label=pick.label; out.pickedTrain=(pick.up===up);
+  out.build=pick.build; out.label=pick.label; out.incl=!!pick.incl; out.pickedTrain=(pick.up===up);
   out.trains=cand.length;
   return out;
 }
@@ -4856,11 +4930,12 @@ function nvdMerge(j){
     var fx=nvdFixFor(v, line, up), kev=!!v.cisaExploitAdd, sev=nvdSev(v), url=nvdAdvisoryUrl(v), local=byId[lc(v.id)];
     var verdict, basis;
     if(fx.build){
-      verdict = !host ? "verify" : (host>=fx.build ? "patched" : (kev?"exposed":"review"));
-      basis = "host build "+(host||"?")+"; vendor says "+line+" is fixed in "+fx.label
+      /* v1.17.30: "last affected" is the newest VULNERABLE build, so a host on exactly that build is exposed */
+      verdict = !host ? "verify" : ((fx.incl ? host>fx.build : host>=fx.build) ? "patched" : (kev?"exposed":"review"));
+      basis = "host build "+(host||"?")+"; vendor says "+line+(fx.incl?(" is affected up to and including "):" is fixed in ")+fx.label
             + (fx.trains>1 ? (fx.pickedTrain?(" (your U"+up+" train)"):(" (no row for U"+(up<0?"?":up)+" - compared against the highest known fix)")) : "");
     } else if(fx.rows){
-      verdict="verify"; basis="vendor lists "+line+" affected below "+(fx.label||"a named release")+", but published no build number to compare - check the advisory against your exact release";
+      verdict="verify"; basis="vendor lists "+line+" affected "+(fx.incl?"up to and including ":"below ")+(fx.label||"a named release")+", but published no build number to compare - check the advisory against your exact release";
     } else {
       verdict="verify"; basis="vendor filed no machine-readable fix for the "+line+" line - check the advisory";
     }
@@ -4870,10 +4945,10 @@ function nvdMerge(j){
          and it decides what a customer report claims. Compare the STRUCTURED fix build each side used
          (local.localFix), never a number scraped back out of the basis prose. */
       var lf=local.localFix||0;
-      if(fx.build && lf && lf!==fx.build){
+      if(fx.build && lf && (fx.incl ? lf<=fx.build : lf!==fx.build)){
         NVD.conflicted++;
         local.verdict=verdict; local.src="NVD (vendor CNA) - CONFLICTS with cve.json";
-        local.basis=basis+"  ***cve.json says the fix build is "+lf+", the vendor says "+fx.build+" - the vendor is authoritative and has been used here; correct cve.json***";
+        local.basis=basis+"  ***cve.json says the fix build is "+lf+", the vendor says "+(fx.incl?"builds up to and including ":"")+fx.build+(fx.incl?" are still affected":"")+" - the vendor is authoritative and has been used here; correct cve.json***";
       } else {
         if(fx.build && lf) NVD.corroborated++;
         /* keep the local verdict where it rests on a config cross-check NVD cannot do (SLP state, AD join) */
@@ -5027,7 +5102,7 @@ function pfind(cat,name,verdict,detail,rel){ return {cat:cat,name:name,verdict:v
 function customShellLines(txt){ var a=String(txt).split("\n"), out=[]; for(var i=0;i<a.length;i++){ var s=trimStr(a[i]); if(!s||s.charAt(0)==="#") continue; if(/^exit\s+0$/.test(s)) continue; if(/^#!/.test(s)) continue; out.push(s); } return out; }
 function listUnder(pre, re){ pre=pre.replace(/\/+$/,"")+"/"; var out=[];
   if(MODE==="toc"){ var kids=tocChildren(pre); for(var i=0;i<kids.length;i++){ var b=kids[i].name; if(!re||re.test(b)) out.push(b); } }
-  else { var dir=ROOT+"\\"+winRel(pre); if(folderExists(dir)){ try{ var fso=new ActiveXObject("Scripting.FileSystemObject"), e=new Enumerator(fso.GetFolder(dir).Files); for(;!e.atEnd();e.moveNext()){ var nm=e.item().Name+""; if(!re||re.test(nm)) out.push(nm); } }catch(x){} } }
+  else { var dir=ROOT+"\\"+winRel(pre); if(folderExists(dir)){ try{ var fso=fsObj(), e=new Enumerator(fso.GetFolder(dir).Files); for(;!e.atEnd();e.moveNext()){ var nm=e.item().Name+""; if(!re||re.test(nm)) out.push(nm); } }catch(x){} } }
   return out;
 }
 function firstLastTs(lines){ var f="",l=""; for(var i=0;i<lines.length;i++){ var m=lines[i].match(/(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})/); if(m){ if(!f) f=m[1]; l=m[1]; } } return {first:f,last:l}; }
@@ -5035,10 +5110,29 @@ function logIntegrity(rels){ for(var i=0;i<rels.length;i++){
     var cand = (typeof rels[i]==="string") ? [rels[i]] : rels[i];   // each entry: one path or a candidate list (7.x var/run/log, scratch, 9.x var/log)
     var rel=resolveLog(cand); var nm=baseName(cand[0]);
     if(!rel){ PERSIST.push(pfind("Log integrity",nm,"na","not captured in this bundle")); continue; }
-    var lines=logLines(rel); var real=0; for(var j=0;j<lines.length;j++) if(trimStr(lines[j])) real++;
+    var lines=logLines(rel); var real=0;
+    /* v1.17.30: no lines at all means the file could not be read or extracted (an empty file reads as one blank
+       line). That is a gap in the read, not evidence of a wipe, and must not be reported as one. */
+    if(!lines.length){ PERSIST.push(pfind("Log integrity",nm,"na","in the bundle but could not be read or extracted - not checkable; open it from the Key Files tab",rel)); continue; }
+    for(var j=0;j<lines.length;j++) if(trimStr(lines[j])) real++;
     if(real<=1){ PERSIST.push(pfind("Log integrity",nm,"suspect","present but EMPTY/near-empty ("+real+" lines) - possible truncation or wipe",rel)); }
     else { var fl=firstLastTs(lines); PERSIST.push(pfind("Log integrity",nm,"clean",nf(real)+" lines"+(fl.first?(", "+fl.first.replace("T"," ")+" -> "+fl.last.replace("T"," ")+" UTC"):""),rel)); }
   } }
+/* v1.17.30: one reading of the syslog configs for all three places that report it. The old patterns matched
+   commented-out lines, any key merely containing "loghost", and - \s* spans newlines - took the NEXT line of
+   the file as the target when the value was blank: a host logging nowhere read as forwarding.
+   Returns "" when nothing is forwarded, else the target; null when the file was not captured. */
+function esxiSyslogTarget(){
+  var t=readMember("etc/vmsyslog.conf"); if(trimStr(t)==="") return null;
+  var m=t.match(/^[ \t]*loghost[ \t]*=[ \t]*([^\r\n]*)$/im), v=m?trimStr(m[1]):"";
+  return (!v || /^<none>$/i.test(v)) ? "" : v;
+}
+function rsyslogForwards(txt){
+  var ls=String(txt||"").split(/\r?\n/), keep=[], i;
+  for(i=0;i<ls.length;i++){ if(/^\s*#/.test(ls[i])) continue; keep.push(ls[i].replace(/\s#.*$/,"")); }
+  var s=keep.join("\n");
+  return /(^|\s)@@?(\([^)]*\))?(\[[0-9A-Fa-f:]|[A-Za-z0-9])/.test(s) || /type\s*=\s*"?omfwd/i.test(s) || /\btarget\s*=\s*"?[A-Za-z0-9\[]/i.test(s);
+}
 function buildPersistence(){
   PERSIST=[];
   if(BTYPE==="esxi"){
@@ -5049,9 +5143,9 @@ function buildPersistence(){
     var rl=readMember("etc/rc.local.d/local.sh");
     if(rl!==""){ var cmds=customShellLines(rl); PERSIST.push(cmds.length? pfind("Persistence","rc.local.d/local.sh (boot script)","suspect",cmds.length+" custom command(s): "+trunc(cmds.join(" | "),160),"etc/rc.local.d/local.sh") : pfind("Persistence","rc.local.d/local.sh (boot script)","clean","default - exit 0, no custom commands","etc/rc.local.d/local.sh")); }
     else PERSIST.push(pfind("Persistence","rc.local.d/local.sh (boot script)","na","not captured"));
-    var vs=readMember("etc/vmsyslog.conf");
-    if(vs!==""){ var lh=(vs.match(/loghost\s*=\s*(.+)/i)||[])[1]; lh=lh?trimStr(lh):""; var none=(lh===""||/<none>/i.test(lh));
-      PERSIST.push(pfind("Tampering","Remote syslog (off-host logging)",none?"review":"clean",none?"loghost=<none> - logs LOCAL only (trivially wiped; no off-host copy)":("forwarding to "+lh),"etc/vmsyslog.conf")); }
+    var lh=esxiSyslogTarget();
+    if(lh!==null){ var none=(lh==="");
+      PERSIST.push(pfind("Tampering","Remote syslog (off-host logging)",none?"review":"clean",none?"no loghost set - logs LOCAL only (trivially wiped; no off-host copy)":("forwarding to "+lh),"etc/vmsyslog.conf")); }
     var acc=NODE.acceptance||"";
     if(acc) PERSIST.push(pfind("Persistence","VIB acceptance level",/community/i.test(acc)?"suspect":"clean","acceptance: "+acc+(/community/i.test(acc)?" - allows UNSIGNED VIBs":""),"commands/localcli_software-acceptance-get.txt"));
     var sk=resolveLog(["etc/ssh/keys-root/authorized_keys"]);
@@ -5079,7 +5173,7 @@ function buildPersistence(){
     var pre = MODE==="tree" ? fileExists(ROOT+"\\etc\\ld.so.preload") : (TOCMAP["etc/ld.so.preload"]!=null);
     PERSIST.push(pre? pfind("Persistence","/etc/ld.so.preload","suspect","present - global shared-library injection; open & inspect","etc/ld.so.preload") : pfind("Persistence","/etc/ld.so.preload","clean","absent - no global preload injection"));
     var rs=readMember("etc/rsyslog.conf");
-    if(rs!==""){ var fwd=/@@?[\w.\-]+(:\d+)?|omfwd|ActionForward|Target\s*=/i.test(rs); PERSIST.push(pfind("Tampering","Remote syslog forwarding",fwd?"clean":"review",fwd?"rsyslog forwards off-host":"no off-host forwarding configured (logs local only)","etc/rsyslog.conf")); }
+    if(rs!==""){ var fwd=rsyslogForwards(rs); PERSIST.push(pfind("Tampering","Remote syslog forwarding",fwd?"clean":"review",fwd?"rsyslog forwards off-host":"no off-host forwarding configured (logs local only)","etc/rsyslog.conf")); }
     else PERSIST.push(pfind("Tampering","Remote syslog forwarding","na","rsyslog.conf not captured"));
     /* SCHEDULED EXECUTION on the appliance. This used to match only "*.service" at the top of
        /etc/systemd/system, which missed the two shapes that matter most:
@@ -5089,9 +5183,12 @@ function buildPersistence(){
                               their code every time a legitimate VMware service starts, and the unit
                               file itself still looks stock. The reference vCenter captures six of
                               these .d directories, so this is the shape that is actually collected. */
-    var units=listUnder("etc/systemd/system/", /\.service$/);
-    var timers=listUnder("etc/systemd/system/", /\.timer$/);
-    var drops=listUnder("etc/systemd/system/", /\.conf$/);      // includes <unit>.service.d/<name>.conf
+    /* v1.17.30: listUnder() sees direct children only, so the drop-ins - which always sit one level down, in
+       <unit>.d/ - were never listed at all. The recursive walk the content check uses finds them. */
+    var units=[], timers=[], drops=[], sdr=systemdUnitRels(), sdi;
+    for(sdi=0;sdi<sdr.length;sdi++){ var sdn=sdr[sdi].substring("etc/systemd/system/".length), sdt=sdn.indexOf("/")<0;
+      if(/\.conf$/i.test(sdn)) drops.push(sdn);                       // <unit>.d/<name>.conf
+      else if(sdt){ if(/\.service$/i.test(sdn)) units.push(sdn); else timers.push(sdn); } }   // *.wants/ holds links to units, not units
     var sd=[]; if(units.length) sd.push(units.length+" unit(s): "+trunc(units.join(", "),90));
     if(timers.length) sd.push(timers.length+" TIMER(s) (scheduled execution): "+trunc(timers.join(", "),90));
     if(drops.length) sd.push(drops.length+" drop-in override(s): "+trunc(drops.join(", "),90));
@@ -5181,7 +5278,7 @@ function systemdUnitRels(){
      catchable). It runs on every vCenter bundle in tree mode via buildPersistence, inside fleet's
      synchronous per-host block. Now bounded and reparse-safe like every other walker. */
   else { var pre="etc/systemd/system", baseD=ROOT+"\\"+winRel(pre), budget={n:0};
-    try{ var fso=new ActiveXObject("Scripting.FileSystemObject");
+    try{ var fso=fsObj();
       if(fso.FolderExists(baseD)){ (function walk(dir,relpre,depth){
         if(depth>WALK_MAXDEPTH || budget.n>WALK_BUDGET) return;
         var fo; try{ fo=fso.GetFolder(dir); }catch(e){ return; }
@@ -5400,9 +5497,9 @@ function buildSecurity(){
       var dcui=adv["/UserVars/DcuiAccess"];
       secAdd(GH,"DCUI access list", dcui?"warn":"pass", dcui?("changed: "+(dcui.s||"?")+" - review who has console access"):"at default (root)"+defNote);
     } else secAdd(GH,"Advanced-settings checks (MOB / lockout / timeouts / DCUI)","na","advanced-list -d capture missing");
-    var vsl=(readMember("etc/vmsyslog.conf").match(/loghost\s*=\s*(.+)/i)||[])[1]; vsl=vsl?trimStr(vsl):"";
-    if(!vsl) secAdd(GH,"Remote syslog","na","vmsyslog.conf not captured");
-    else secAdd(GH,"Remote syslog", vsl==="<none>"?"warn":"pass", vsl==="<none>"?"loghost=<none> - logs LOCAL only (trivially wiped)":("forwarding to "+vsl));
+    var vsl=esxiSyslogTarget();
+    if(vsl===null) secAdd(GH,"Remote syslog","na","vmsyslog.conf not captured");
+    else secAdd(GH,"Remote syslog", vsl===""?"warn":"pass", vsl===""?"no loghost set - logs LOCAL only (trivially wiped)":("forwarding to "+vsl));
     var ntp=readMember("commands/localcli_--formatterjson-system-ntp-get.txt");
     if(trimStr(ntp)){ var en=/"Enabled":\s*true/i.test(ntp), sync=/"Time Synchronized":\s*true/i.test(ntp);
       secAdd(GH,"NTP time sync", (en&&sync)?"pass":(en?"warn":"fail"), en?("enabled, "+(sync?"synchronized":"NOT synchronized")):"DISABLED - host clock free-running (timestamps in this triage may drift)"); }
@@ -5416,7 +5513,7 @@ function buildSecurity(){
     else secAdd(GH,"SSO configuration","na","sso-config capture missing");
     var rs=readMember("etc/rsyslog.conf");
     if(rs==="") secAdd(GH,"Remote syslog forwarding","na","rsyslog.conf not captured");
-    else { var fwd=/@@?[\w.\-]+(:\d+)?|omfwd|ActionForward|Target\s*=/i.test(rs);
+    else { var fwd=rsyslogForwards(rs);
       secAdd(GH,"Remote syslog forwarding", fwd?"pass":"warn", fwd?"rsyslog forwards off-host":"no off-host forwarding (appliance logs local only)"); }
     var vnc=readMember("etc/ntp.conf"); var vsrv=String(vnc).match(/^\s*server\s+\S+/im);
     secAdd(GH,"NTP time sync", vnc?(vsrv?"pass":"fail"):"na", vnc?(vsrv?"servers configured":"no servers configured"):"not captured");
@@ -5624,7 +5721,7 @@ function buildSpecEsxi(){
   var adv = /Failed to query|not running|ERROR_FILE_NOT_FOUND/i.test(lsa) ? "Not AD-joined (LSASS/likewise not running)" : ((lsa.match(/Domain:\s*(\S+)/i)||[])[1] ? ("Joined to "+(lsa.match(/Domain:\s*(\S+)/i)||[])[1]) : (trimStr(lsa)?"see lw-lsa_get-status":""));
   kvAdd(sec,"AD integration", adv);
   kvAdd(sec,"VIB acceptance level", NODE.acceptance);
-  var vsl=(readMember("etc/vmsyslog.conf").match(/loghost\s*=\s*(.+)/i)||[])[1]; if(vsl) vsl=trimStr(vsl); kvAdd(sec,"Remote syslog (loghost)", vsl==="<none>"?"<none> (local only)":vsl);
+  var vsl=esxiSyslogTarget(); kvAdd(sec,"Remote syslog (loghost)", vsl===""?"<none> (local only)":vsl);
   kvAdd(sec,"Bundle captured", NODE.captured);
 }
 function buildSpecVcsa(){
@@ -5712,7 +5809,7 @@ function parseBlocks(txt){ var lines=String(txt).split("\n"), out=[], cur=null;
    ============================================================ */
 function findVmxRels(){ var out=[];
   if(MODE==="toc"){ for(var i=0;i<TOC.length;i++){ var r=TOC[i].rel; if(/\.vmx$/i.test(r) && !/\.vmxf$/i.test(r)) out.push(r); } }
-  else { var fso=new ActiveXObject("Scripting.FileSystemObject"), budget={n:0};
+  else { var fso=fsObj(), budget={n:0};
     (function walk(dir,depth){ if(depth>9||budget.n>30000) return; var fo; try{ fo=fso.GetFolder(dir); }catch(e){ return; }
       try{ var e=new Enumerator(fo.Files); for(;!e.atEnd();e.moveNext()){ budget.n++; var it=e.item(), nm=it.Name+""; if(/\.vmx$/i.test(nm)&&!/\.vmxf$/i.test(nm)) out.push((it.Path+"").substring(ROOT.length+1).replace(/\\/g,"/")); } }catch(e1){}
       try{ var s=new Enumerator(fo.SubFolders); for(;!s.atEnd();s.moveNext()){ var sub=s.item();
@@ -5740,7 +5837,7 @@ function readMemberBounded(path, rel){
 }
 function catMember(rel){
   if(MODE==="tree"){ try{ var p=ROOT+"\\"+winRel(rel); return fileExists(p)?readMemberBounded(p,rel):""; }catch(e){ return ""; } }
-  var fso=new ActiveXObject("Scripting.FileSystemObject"), tmp=fso.GetSpecialFolder(2)+"", out=tmp+"\\vsbcat_"+uid()+".dat";
+  var fso=fsObj(), tmp=fso.GetSpecialFolder(2)+"", out=tmp+"\\vsbcat_"+uid()+".dat";
   runBat(['"'+batEsc(TAR)+'" -xOf "'+batEsc(ARCHIVE)+'" "'+batEsc(tarPat(PREFIX+"/"+rel))+'" > "'+batEsc(out)+'" 2>nul'], false);
   var t=""; try{ if(fso.FileExists(out)){ t=readMemberBounded(out,rel); fso.DeleteFile(out); } }catch(e){}
   return t;
@@ -5748,7 +5845,7 @@ function catMember(rel){
 /* batch-extract members to a SHORT %TEMP% dir with --strip-components=1 (drops the long <host> prefix)
    so the deep vSAN paths stay under MAX_PATH. Returns the temp base dir. */
 function extractStripToTemp(rels){
-  var fso=new ActiveXObject("Scripting.FileSystemObject"), base=fso.GetSpecialFolder(2)+"\\vsbvmx_"+uid();
+  var fso=fsObj(), base=fso.GetSpecialFolder(2)+"\\vsbvmx_"+uid();
   ensureDir(base);
   /* -T list file = ONE archive pass for all .vmx (the old argv batches of 25 cost one full
      archive traversal EACH). Plain FSO write, NO BOM - bsdtar would eat it as a filename. */
@@ -5888,7 +5985,7 @@ function scanEsxiEncFolders(vmxRels){
     var rn=nm.match(VM_RENAMED_RE); if(rn) f.renamed.push(nm);
   }
   if(MODE==="toc"){ for(i=0;i<TOC.length;i++) addFile(TOC[i].rel); }
-  else { var fso=new ActiveXObject("Scripting.FileSystemObject"), budget={n:0};
+  else { var fso=fsObj(), budget={n:0};
     (function walk(dir,depth){ if(depth>9||budget.n>40000) return; var fo; try{ fo=fso.GetFolder(dir); }catch(e){ return; }
       try{ var e2=new Enumerator(fo.Files); for(;!e2.atEnd();e2.moveNext()){ budget.n++; var it=e2.item(); addFile((it.Path+"").substring(ROOT.length+1).replace(/\\/g,"/")); } }catch(e3){}
       try{ var s=new Enumerator(fo.SubFolders); for(;!s.atEnd();s.moveNext()){ var sub=s.item();
@@ -5954,17 +6051,20 @@ function parseVmdkDesc(txt){
    dump-vmdk-rdm-info.sh*.txt. That capture is authoritative (it names passthrough vs not, and the
    LUN); the descriptor corroborates it and covers the case where the capture is absent. */
 function parseRdmCapture(txt){
-  var out=[], lines=String(txt||"").split("\n"), i, m;
+  var out=[], lines=String(txt||"").split("\n"), i, m, cur=null;
   for(i=0;i<lines.length;i++){
     var ln=trimStr(lines[i]); if(!ln) continue;
     /* "Disk <file> is a Non-passthrough Raw Device Mapping" / "... is a Passthrough Raw Device Mapping" */
-    m=ln.match(/^Disk\s+(\S+)\s+is\s+an?\s+(.*?)\s*Raw Device Mapping/i);
+    /* v1.17.30: file names may hold spaces. The name used to stop at the first one, so such an RDM was missed
+       and its "Maps to:" line overwrote the LUN of the disk listed before it. */
+    m=ln.match(/^Disk\s+(.+?)\s+is\s+an?\s+((?:\S+\s+)*?)Raw Device Mapping/i);
     if(m){ var mode=trimStr(m[2]);
       out.push({file:m[1], mode:mode||"Raw Device Mapping",
                 phys:/pass-?through/i.test(mode) && !/non-?pass-?through/i.test(mode), lun:""});
-      continue; }
+      cur=out[out.length-1]; continue; }
+    if(/^Disk\s/i.test(ln)){ cur=null; continue; }                  // some other disk: its details are not this mapping's
     m=ln.match(/^Maps to:\s*(\S+)/i);
-    if(m && out.length) out[out.length-1].lun=m[1];
+    if(m && cur) cur.lun=m[1];
   }
   return out;
 }
@@ -6146,7 +6246,7 @@ function drmDumpSets(){
     if(n>d.hi){ d.hi=n; d.hiRel=rel; } if(n<d.lo){ d.lo=n; d.loRel=rel; } }
   if(MODE==="toc"){ var r=tocRange("var/log/vmware/vpxd/drmdump/"); for(i=r.lo;i<r.hi;i++) track(r.a[i].rel); }
   else { var base=ROOT+"\\"+winRel("var/log/vmware/vpxd/drmdump");
-    try{ var fso=new ActiveXObject("Scripting.FileSystemObject"), s=new Enumerator(fso.GetFolder(base).SubFolders);
+    try{ var fso=fsObj(), s=new Enumerator(fso.GetFolder(base).SubFolders);
       for(;!s.atEnd();s.moveNext()){ var dom2=s.item().Name+"";
         var names=listUnder("var/log/vmware/vpxd/drmdump/"+dom2+"/", /^Plmt-\d+\.log(\.gz)?$/i);
         for(i=0;i<names.length;i++) track("var/log/vmware/vpxd/drmdump/"+dom2+"/"+names[i]); } }catch(e){} }
@@ -6186,7 +6286,7 @@ function vsanHealthBaseline(){
   var cm=names[0].match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-cloud_health/i);
   if(cm) res.clusterUuid=lc(cm[1]);
   if(MODE==="toc"){ /* archive mtime not in TOC parse - leave stamp blank */ }
-  else { try{ var fso=new ActiveXObject("Scripting.FileSystemObject");
+  else { try{ var fso=fsObj();
     var dt=fso.GetFile(ROOT+"\\"+winRel(pre+names[0])).DateLastModified; res.stamp=String(dt); }catch(e){} }
   var txt=readMemberGz(pre+names[0])||"", m;
   var re=/"@type":\s*"vim\.(VirtualMachine|HostSystem)",\s*"moId":\s*"((?:vm|host)-\d+)",\s*"name":\s*"([0-9a-f]{64})"/g;
@@ -6219,6 +6319,11 @@ function crackHashes(hashSets, dictArr){
 function parseVcsaVms(){
   var lines=vpxdLines(), i, m;
   var vmName={}, hostName={}, span={first:"",last:""};
+  /* v1.17.30: names a VM had EARLIER in the window (or in the baseline). A renamed VM keeps its MoRef, and its
+     files keep the old name, so without this one VM became two or three rows - the extra ones flagged as
+     deleted or encrypted. */
+  var vmWas={}, vmxSeen={};
+  function was(mo, nm){ if(!nm || nm===vmName[mo]) return; var a=vmWas[mo]=vmWas[mo]||[]; if(arrIndex(a,nm)<0) a.push(nm); }
   var folder={};   // vmx-base -> {gets,puts,files{},ds{},users{},firstGet,lastGet,putDs{},guid}
   /* vSAN GUID-path sources, best first:
      A) a LITERAL /vmfs/volumes/vsan:<ds>/<vmGuid>/<file> in vpxd (exact - no inference).
@@ -6243,7 +6348,7 @@ function parseVcsaVms(){
   for(i=lines.length-1;i>=0;i--){ dm=lines[i].match(DATE_RE); if(dm){ span.last=dm[1]; break; } }
   for(i=0;i<lines.length;i++){ var ln=lines[i];
     if(ln.indexOf("[vim.")>=0){
-      VM_RE.lastIndex=0; while((m=VM_RE.exec(ln))){ if(!vmName[m[1]]) vmName[m[1]]=trimStr(m[2]); }
+      VM_RE.lastIndex=0; while((m=VM_RE.exec(ln))){ var vnm=trimStr(m[2]), vold=vmName[m[1]]; if(vold!==vnm){ vmName[m[1]]=vnm; was(m[1], vold); } }   // latest name wins
       HOST_RE.lastIndex=0; while((m=HOST_RE.exec(ln))){ if(!hostName[m[1]]) hostName[m[1]]=trimStr(m[2]); }
     }
     /* A) literal vSAN paths (ds:///vmfs/volumes/vsan:<ds>/<vmGuid>/<file> and the bare form) */
@@ -6260,13 +6365,25 @@ function parseVcsaVms(){
       var bm=fn.match(/^(.+)\.vmx$/i); var user=(ln.match(/user=(\S+)\]/)||[])[1]||"";
       var fguid=(segs.length>=2 && /^[0-9a-f][0-9a-f-]{34}[0-9a-f]$/i.test(segs[0])) ? lc(segs[0]) : "";
       if(fguid) dsPair.push({guid:fguid, ds:ds});
-      var vmKey=""; if(bm) vmKey=bm[1];
-      else { var fb=fn.match(/^(.+?)(?:_\d+)?\.(vmdk|nvram|vmsd|vmxf)$/i); if(fb) vmKey=fb[1]; }
-      if(vmKey){ var fr=folder[lc(vmKey)]; if(!fr){ fr={name:vmKey, gets:0, puts:0, files:{}, ds:{}, putDs:{}, users:{}, guid:""}; folder[lc(vmKey)]=fr; }
+      var vmKey=""; if(bm){ vmKey=bm[1]; vmxSeen["#"+lc(vmKey)]=1; }
+      else { var fb=fn.match(/^(.+?)(?:-(?:flat|delta|ctk|sesparse|rdmp?|digest))?\.(vmdk|nvram|vmsd|vmxf)$/i); if(fb) vmKey=fb[1]; }
+      if(vmKey){ var fr=folder["#"+lc(vmKey)]; if(!fr){ fr={name:vmKey, gets:0, puts:0, files:{}, ds:{}, putDs:{}, users:{}, guid:""}; folder["#"+lc(vmKey)]=fr; }
         if(verb==="GET") fr.gets++; else { fr.puts++; fr.putDs[ds]=1; }
         fr.files[fn]=1; fr.ds[ds]=1; if(user) fr.users[user]=1;
         if(fguid && !fr.guid){ fr.guid=fguid; fr.guidDs=ds; } } }
   }
+  /* v1.17.30: "web_1.vmdk", "web-000001.vmdk" and "web_1-000002-ctk.vmdk" are all disks of "web"; the snapshot
+     forms used to become VMs of their own. A suffix is only cut when the full stem is not itself a VM's name. */
+  (function(){ var known={}, k, a, b, x; for(k in vmxSeen) if(vmxSeen.hasOwnProperty(k)) known[k]=1;
+    for(k in vmName) if(vmName.hasOwnProperty(k)) known["#"+lc(vmName[k])]=1;
+    for(k in vmWas) if(vmWas.hasOwnProperty(k)) for(x=0;x<vmWas[k].length;x++) known["#"+lc(vmWas[k][x])]=1;
+    var merged={};
+    for(k in folder){ if(!folder.hasOwnProperty(k)) continue; a=folder[k]; var nm=a.name;
+      if(!known["#"+lc(nm)]){ nm=nm.replace(/-\d{6}$/,""); if(!known["#"+lc(nm)]) nm=nm.replace(/_\d{1,3}$/,""); }
+      b=merged["#"+lc(nm)]; if(!b){ a.name=nm; merged["#"+lc(nm)]=a; continue; }
+      b.gets+=a.gets; b.puts+=a.puts; if(!b.guid && a.guid){ b.guid=a.guid; b.guidDs=a.guidDs; }
+      var sets=["files","ds","putDs","users"]; for(x=0;x<sets.length;x++) for(var y in a[sets[x]]) if(a[sets[x]].hasOwnProperty(y)) b[sets[x]][y]=1; }
+    folder=merged; })();
   var drm=drmDumpSets(), placeNew={}, placeOld={}, specNew={}, dNew="", dOld="";
   for(i=0;i<(drm.latest||[]).length;i++){ var r1=parseDrmPlacement(drm.latest[i]); dNew=dNew||r1.date;
     for(var kk in r1.place) if(r1.place.hasOwnProperty(kk)) placeNew[kk]=r1.place[kk];
@@ -6309,16 +6426,21 @@ function parseVcsaVms(){
   var eph=/^(vCLS-|cp-template-|cp-replica-)/i;
   var uuidName=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   var byName={}, order=[];
-  function row(name){ var k=lc(name); var v=byName[k];
+  function row(name){ var k="#"+lc(name); var v=byName[k];
     if(!v){ v={ name:name, os:"", vcpu:0, memMB:0, disks:[], ndisk:0, vsan:false, ds:"", running:false,
-      cfg:"", mo:[], moBase:"", host:"", status:"", enc:"", src:{}, guidPath:"", guidSrc:"", specSrc:"", blob:"" }; byName[k]=v; order.push(v); }
+      cfg:"", mo:[], moBase:"", was:[], host:"", status:"", enc:"", src:{}, guidPath:"", guidSrc:"", specSrc:"", blob:"" }; byName[k]=v; order.push(v); }
     return v; }
+  var alias={};                                  // "#"+former name -> the VM's row
   for(var mo1 in vmName){ if(!vmName.hasOwnProperty(mo1)) continue; var v1=row(vmName[mo1]); v1.mo.push(mo1); v1.src["vpxd"]=1; }
   for(var mo2 in hb.vms){ if(!hb.vms.hasOwnProperty(mo2)) continue;
-    var nm2=baseNames[mo2]; if(nm2==null){ var v2b=row("(unnamed "+mo2+")"); v2b.moBase=mo2; v2b.src["baseline"]=1; continue; }
+    var nm2=baseNames[mo2];
+    if(vmName[mo2]){ var v2c=row(vmName[mo2]); v2c.moBase=mo2; v2c.src["baseline"]=1; was(mo2, nm2); continue; }   // same MoRef = same VM, whatever it was called then
+    if(nm2==null){ var v2b=row("(unnamed "+mo2+")"); v2b.moBase=mo2; v2b.src["baseline"]=1; continue; }
     var v2=row(nm2); v2.moBase=mo2; v2.src["baseline"]=1; }
-  for(var fk in folder){ if(!folder.hasOwnProperty(fk)) continue; var fr2=folder[fk];
-    var v3=row(fr2.name); v3.src["backup-io"]=1;
+  for(var mw in vmWas){ if(!vmWas.hasOwnProperty(mw) || !vmName[mw]) continue; var vw=row(vmName[mw]);
+    for(i=0;i<vmWas[mw].length;i++){ if(arrIndex(vw.was,vmWas[mw][i])<0) vw.was.push(vmWas[mw][i]); alias["#"+lc(vmWas[mw][i])]=vw; } }
+  for(var fk in folder){ if(!folder.hasOwnProperty(fk)) continue; var fr2=folder[fk], fkl="#"+lc(fr2.name);
+    var v3=byName[fkl]||alias[fkl]||row(fr2.name); v3.src["backup-io"]=1;
     for(var fn2 in fr2.files){ if(fr2.files.hasOwnProperty(fn2) && /\.vmdk$/i.test(fn2) && v3.disks.length<24){ var seen=false;
       for(i=0;i<v3.disks.length;i++) if(v3.disks[i]===fn2) seen=true; if(!seen) v3.disks.push(fn2); } }
     v3.ndisk=v3.disks.length;
@@ -6328,9 +6450,12 @@ function parseVcsaVms(){
       if(r3.u){ v3.guidPath=vsanGuidPath(r3.u, fr2.guid); v3.guidSrc=r3.derived?"vpxd /folder GUID + vSAN datastore UUID derived from the vsan-health cluster UUID":"vpxd /folder GUID + dsName joined to a vSAN UUID seen in a vpxd vsan: path"; } }
   }
   /* A) exact literal vsan: paths win over any joined/derived value */
-  for(var vk in vsanByVm){ if(!vsanByVm.hasOwnProperty(vk)) continue; var hit=byName[vk]; if(!hit) continue;
+  for(var vk in vsanByVm){ if(!vsanByVm.hasOwnProperty(vk)) continue; var hit=byName["#"+vk]||alias["#"+vk]; if(!hit) continue;
     hit.guidPath=vsanGuidPath(vsanByVm[vk].ds, vsanByVm[vk].guid); hit.guidSrc="literal /vmfs/volumes/vsan: path in vpxd"; hit.vsan=true; }
   // status + encrypted labeling
+  /* v1.17.30: without a DRS dump nothing in the bundle says which VMs were on - "not powered on" would be a
+     statement about evidence that is not there; likewise "gone from the logs" when no vpxd log was read. */
+  var haveDrs=!!dNew || (function(){ for(var x in placeNew) if(placeNew.hasOwnProperty(x)) return true; return false; })(), haveVpxd=lines.length>0;
   for(i=0;i<order.length;i++){ var v=order[i];
     var on=false, hostMo="", specMo="";
     for(var q=0;q<v.mo.length;q++){ if(placeNew[v.mo[q]]){ on=true; hostMo=placeNew[v.mo[q]]; specMo=v.mo[q]; break; } }
@@ -6344,15 +6469,17 @@ function parseVcsaVms(){
     if(!sp){ for(var q2=0;q2<v.mo.length && !sp;q2++) sp=specNew[v.mo[q2]]; if(!sp && v.moBase) sp=specNew[v.moBase]; }
     if(sp){ v.vcpu=sp.vcpu; v.memMB=sp.memMB; v.specSrc="DRS dump VMData (drmdump/Plmt-*)"; }
     var restored = /-restore\d*$/i.test(v.name) || v.src["restored-files"];
-    var reReg = v.moBase && v.mo.length && v.mo[0]!==v.moBase && !eph.test(v.name) && !uuidName.test(v.name);
+    var newMo=[]; if(v.moBase) for(q=0;q<v.mo.length;q++) if(!hb.vms.hasOwnProperty(v.mo[q])) newMo.push(v.mo[q]);
+    var reReg = newMo.length && !eph.test(v.name) && !uuidName.test(v.name);
     if(on) v.status="powered on";
     else if(v.src["backup-io"]) v.status="registered (backup read its files in the log window)";
-    else if(v.src["baseline"] && !v.src["vpxd"]) v.status="in vSAN-health baseline only - powered off / template / removed since";
+    else if(v.src["baseline"] && !v.src["vpxd"]) v.status=haveVpxd?"in vSAN-health baseline only - powered off / template / removed since":"in vSAN-health baseline only - current state unknown (no vpxd log was read)";
+    else if(!haveDrs) v.status="power state unknown - no DRS dump in this bundle";
     else v.status="seen in vpxd window; not powered on in newest DRS dump";
     if(restored) v.enc="restored from backup - original likely encrypted/lost";
-    else if(reReg) v.enc="re-registered since baseline ("+v.moBase+" -> "+v.mo.join("/")+") - restored?";
-    else if(!v.running && v.src["baseline"] && !v.src["vpxd"] && !v.src["backup-io"] && !eph.test(v.name) && !uuidName.test(v.name)) v.enc="not seen in current logs - review (deleted, or encrypted before the log window)";
-    v.cfg=""; v.blob=lc(v.name+" "+v.mo.join(" ")+" "+v.moBase+" "+v.host+" "+v.status+" "+v.enc+" "+v.disks.join(" ")+" "+v.guidPath);
+    else if(reReg) v.enc="re-registered since baseline ("+v.moBase+" -> "+newMo.join("/")+") - restored?";
+    else if(haveVpxd && !v.running && v.src["baseline"] && !v.src["vpxd"] && !v.src["backup-io"] && !eph.test(v.name) && !uuidName.test(v.name)) v.enc="not seen in current logs - review (deleted, or encrypted before the log window)";
+    v.cfg=""; v.blob=lc(v.name+" "+v.was.join(" ")+" "+v.mo.join(" ")+" "+v.moBase+" "+v.host+" "+v.status+" "+v.enc+" "+v.disks.join(" ")+" "+v.guidPath);
   }
   /* share every moref->name we resolved (vpxd tokens AND the cracked vSAN-health baseline) so
      parseVmEvents can name a VM the live vpxd window never mentions by name. */
@@ -6373,7 +6500,7 @@ function parseVcsaVms(){
   VMS=order;
   VMS.sort(function(a,b){ var ea=a.enc?0:1, eb=b.enc?0:1; if(ea!==eb) return ea-eb;
     if(a.running!==b.running) return a.running?-1:1; return lc(a.name)<lc(b.name)?-1:(lc(a.name)>lc(b.name)?1:0); });
-  VCSA_VM_META={ span:span, drmNew:dNew, drmOld:dOld, baseStamp:hb.stamp||"",
+  VCSA_VM_META={ span:span, noDrs:!haveDrs, drmNew:dNew, drmOld:dOld, baseStamp:hb.stamp||"",
     hostName:hostName,                          // moref -> fqdn (vpxd, plus vSAN-baseline cracked names)
     hostsInBaseline:hb.hosts||{},               // moref -> name-hash (presence in the vSAN health capture)
     hostBaseNames:baseNames||{},                // moref -> cracked real name where sha256 recovery succeeded
@@ -6547,8 +6674,9 @@ function renderVcsaVms(){
   var rows=vmsFiltered(), i, on=0, enc=0, base=0;
   for(i=0;i<VMS.length;i++){ if(VMS[i].running) on++; if(VMS[i].enc) enc++; if(VMS[i].src&&VMS[i].src["baseline"]) base++; }
   var meta=VCSA_VM_META||{};
+  var noPlace=meta.noDrs?"unknown - this bundle holds no DRS dump":"not powered on in the newest DRS dump";
   $("vmsInfo").innerHTML = nf(VMS.length)+" VMs (from vpxd / DRS dumps / vSAN-health"+(meta.baseStamp?(" baseline "+esc(String(meta.baseStamp).substring(0,10))):"")+") &middot; "
-    +on+" powered on"+(meta.drmNew?(" @ "+esc(meta.drmNew)):"")
+    +(meta.noDrs?'<b>power state and host unknown - no DRS dump in this bundle</b>':(on+" powered on"+(meta.drmNew?(" @ "+esc(meta.drmNew)):"")))
     +(enc?(' &middot; <b style="color:#ff8b8b">'+enc+' restored / review</b>'):'')
     +(rows.length<VMS.length?(' &middot; <b>'+nf(rows.length)+' shown</b>'+(VM_SIMPLE?' <span class="muted">(Simplified - host identified only)</span>':'')):'');
   if(VM_SIMPLE){ renderVmsSimple(rows); return; }
@@ -6570,7 +6698,7 @@ function renderVcsaVms(){
     var srcs=[]; for(var sk in v.src){ if(v.src.hasOwnProperty(sk)) srcs.push(sk); }
     var srcTip=srcs.length?("evidence sources: "+srcs.join(", ")):"";
     h+='<tr data-vcvm="'+esc(v.name)+'" style="cursor:pointer"><td><b title="'+esc(srcTip||v.name)+'">'+esc(v.name)+'</b></td><td class="mono muted" style="font-size:11px" title="'+esc(v.mo.length?("current MoRef(s): "+v.mo.join(", ")):"no current MoRef in the retained logs")+(v.moBase?("\nbaseline MoRef: "+v.moBase):"")+'">'+esc(mo)+'</td>'
-      +'<td class="mono" title="'+esc(v.host?("running on "+v.host+" (newest DRS dump)"):"not powered on in the newest DRS dump")+'">'+esc(v.host||"-")+'</td>'
+      +'<td class="mono" title="'+esc(v.host?("running on "+v.host+" (newest DRS dump)"):noPlace)+'">'+esc(v.host||"-")+'</td>'
       +'<td class="mono" style="text-align:center" title="'+esc(v.specSrc?("source: "+v.specSrc):"no DRS VMData for this VM (not powered on in the newest dump)")+'">'+(v.vcpu?v.vcpu:'<span class="muted">-</span>')+'</td>'
       +'<td class="mono" style="text-align:center" title="'+esc(v.specSrc?("source: "+v.specSrc):"no DRS VMData for this VM (not powered on in the newest dump)")+'">'+esc(fmtMB(v.memMB))+'</td>'
       +'<td class="mono" title="'+esc(v.disks.length?("from backup I/O: "+v.disks.join("  |  ")):"no backup .vmdk reads seen for this VM in the log window")+'">'+(v.ndisk?(v.ndisk+' <span class="muted">('+esc(trunc(v.disks.join(", "),40))+')</span>'):'<span class="muted">-</span>')+'</td>'
@@ -6597,7 +6725,9 @@ function renderVcsaVms(){
    just test cfg for emptiness - the string is non-empty and points at nothing. */
 function vmxIsMissing(cfgRel){ return /\(vmx missing\)$/i.test(String(cfgRel||"")); }
 function vcVmByName(nm){ for(var i=0;i<VMS.length;i++){ if(VMS[i] && VMS[i].name===nm) return VMS[i]; } return null; }
-function vmEventsFor(nm){ var o=[], k=lc(nm); for(var i=0;i<VMEV.length;i++){ if(lc(VMEV[i].vm)===k) o.push(VMEV[i]); }
+function vmEventsFor(nm){ var o=[], want={}, v=vcVmByName(nm), i; want["#"+lc(nm)]=1;
+  if(v && v.was) for(i=0;i<v.was.length;i++) want["#"+lc(v.was[i])]=1;      // v1.17.30: events logged under an earlier name
+  for(i=0;i<VMEV.length;i++){ if(want["#"+lc(VMEV[i].vm)]) o.push(VMEV[i]); }
   o.sort(function(a,b){ return a.epoch-b.epoch; }); return o; }
 /* v1.17.27 (R5): was a second top-level kvRow(). Function declarations hoist and the LAST one wins, so
    the Overview's div helper silently replaced this table-row helper for every caller below: escaped
@@ -6623,7 +6753,8 @@ function openVcVm(nm){
   h+='<div class="panel" style="margin-bottom:10px"><h4>Identity &amp; recovery</h4><table>'
     +kvTr("MoRef (current)", mo?esc(mo):"", "vCenter managed-object ID(s) seen in the retained vpxd logs.")
     +kvTr("MoRef (baseline)", moB?esc(moB):"", "MoRef in the vSAN-health baseline snapshot. A DIFFERENT value from the current one means the VM was re-registered - deleted and restored, typically - since that snapshot.")
-    +kvTr("Host", v.host?esc(v.host):"", v.host?("Placement from the newest DRS dump."):"Not powered on in the newest DRS placement dump, so no host is known.")
+    +kvTr("Host", v.host?esc(v.host):"", v.host?("Placement from the newest DRS dump."):((VCSA_VM_META&&VCSA_VM_META.noDrs)?"This bundle holds no DRS dump, so neither the host nor the power state is known.":"Not powered on in the newest DRS placement dump, so no host is known."))
+    +((v.was&&v.was.length)?kvTr("Former name(s)", esc(v.was.join(", ")), "Same MoRef under an earlier name in the retained logs or the vSAN-health baseline - the VM was renamed. Its files usually keep the old name."):"")
     +kvTr("vCPU / vRAM", (v.vcpu?esc(v.vcpu+" vCPU"):"")+(v.memMB?(" / "+esc(fmtMB(v.memMB))):""), v.specSrc?("source: "+v.specSrc):"No DRS VMData for this VM - it was not powered on in the newest dump, which is the only sizing source in a vCenter bundle.")
     +kvTr("vDisks (backup I/O)", v.disks&&v.disks.length?esc(v.disks.join(", ")):"", "Disks inferred from backup .vmdk reads in the vpxd /folder traffic. NOT a full disk list - a vc-support bundle has no .vmx.")
     +kvTr("vSAN GUID path", v.guidPath?('<span class="lnk" data-copy="'+esc(v.guidPath)+'">'+esc(v.guidPath)+'</span>'):"", v.guidPath?("THE RECOVERY HANDLE - it survives a ransomware rename of the .vmx. Source: "+(v.guidSrc||"vpxd")+". Click to copy."):(v.vsan?"On vSAN, but no folder GUID appeared in the retained logs.":"Not on vSAN - no vSAN GUID path."))
@@ -6794,11 +6925,12 @@ function vmLogRels(cfgRel){
    to use a little of it. Head AND tail, because a VM's power-on sits at the start and its snapshot /
    guest-op activity accretes at the end - a head-only read would silently drop the recent half. */
 var VMLOG_CLICK_HEAD=2*1024*1024, VMLOG_CLICK_TAIL=2*1024*1024;
-function vmLogText(rel){
+function vmLogText(rel, ready){       // ready: a copy parseVmLog() already extracted
   var path="", tmpCopy=false, out={txt:"", capped:false, size:-1};
-  if(MODE==="tree"){ path=ROOT+"\\"+winRel(rel); if(!fileExists(path)) return out; }
+  if(ready && fileExists(ready)) path=ready;
+  else if(MODE==="tree"){ path=ROOT+"\\"+winRel(rel); if(!fileExists(path)) return out; }
   else {
-    var fso=new ActiveXObject("Scripting.FileSystemObject");
+    var fso=fsObj();
     path=(fso.GetSpecialFolder(2)+"")+"\\vsbcat_"+uid()+".dat"; tmpCopy=true;
     runBat(['"'+batEsc(TAR)+'" -xOf "'+batEsc(ARCHIVE)+'" "'+batEsc(tarPat(PREFIX+"/"+rel))+'" > "'+batEsc(path)+'" 2>nul'], false);
     if(!fileExists(path)) return out;
@@ -6810,7 +6942,7 @@ function vmLogText(rel){
   } else {
     out.txt=readCappedText(path, VMLOG_CLICK_HEAD+VMLOG_CLICK_TAIL);
   }
-  if(tmpCopy){ try{ new ActiveXObject("Scripting.FileSystemObject").DeleteFile(path); }catch(e){} }
+  if(tmpCopy){ try{ fsObj().DeleteFile(path); }catch(e){} }
   return out;
 }
 var VMLOG_EVMAX=600;
@@ -6822,7 +6954,13 @@ function parseVmLog(cfgRel){
   var logs=vmLogRels(cfgRel), all=[], dropped=0, i, j, capped=[];
   function newest(max){ if(all.length<=max) return; all.sort(function(a,b){ return a.epoch-b.epoch; });
     dropped+=all.length-max; all=all.slice(all.length-max); }
-  for(i=0;i<logs.length;i++){ var got=vmLogText(logs[i]); var txt=got.txt; if(!txt) continue;
+  /* v1.17.30: extracting one member reads the archive end to end, so a VM with ten rotations cost ten passes.
+     All of them now come out in one. Not when they are very large together - they would all sit in %TEMP%. */
+  var base="", tot=0;
+  if(MODE==="toc" && logs.length>1){ for(i=0;i<logs.length;i++) tot+=(TOCMAP[logs[i]]||0);
+    if(tot<=1024*1024*1024){ try{ base=extractStripToTemp(logs); }catch(eX){ base=""; } } }
+  try{
+  for(i=0;i<logs.length;i++){ var got=vmLogText(logs[i], base?(base+"\\"+winRel(logs[i])):""); var txt=got.txt; if(!txt) continue;
     if(got.capped) capped.push(baseName(logs[i])+" ("+fmtSize(got.size)+")");
     var lines=txt.split("\n"), src=baseName(logs[i]), ev=[], lastMig=0, pendTake=-1;
     for(j=0;j<lines.length;j++){ var ln=lines[j];
@@ -6867,6 +7005,7 @@ function parseVmLog(cfgRel){
     }
     all=all.concat(ev); newest(VMLOG_EVMAX);
   }
+  }finally{ if(base) deleteTree(base); }
   all.sort(function(a,b){ return a.epoch-b.epoch; });
   return {logs:logs, events:all, capped:capped, dropped:dropped};
 }
@@ -7010,11 +7149,36 @@ function rPick(rows){
 function rPickNote(total,what){ return total>REPORT_MAX?('<p class="muted">Showing '+nf(REPORT_MAX)+' of '+nf(total)+' '+what+' (report cap): the highest-scored rows first, then the most recent. The rows left out are the oldest of the lowest-scored. Export the tab to CSV for the complete set.</p>'):''; }
 function rCapped(total){ return total>REPORT_MAX?REPORT_MAX:total; }
 function rCapNote(total,what){ return total>REPORT_MAX?('<p class="muted">Showing the first '+nf(REPORT_MAX)+' of '+nf(total)+' '+what+' (report cap). Export the tab to CSV for the complete set.</p>'):''; }
-function rWinLabel(){ var f="", t=""; try{ f=trimStr($("dfrom").value||""); t=trimStr($("dto").value||""); }catch(e){}
+/* v1.17.30: the window that was APPLIED, not the text in the boxes - a rejected date left there was printed on
+   the report as though the rows had been filtered by it */
+function rWinLabel(){ function ds(n){ n=String(n||""); return n.length===8?(n.substring(0,4)+"-"+n.substring(4,6)+"-"+n.substring(6)):""; }
+  var f=ds(DFROM), t=ds(DTO);
   if(!f && !t) return ""; return "Case window "+(f||"(open)")+" to "+(t||"(open)")+" UTC"; }
 function rWinNote(){ var w=rWinLabel(); return w?(' <span class="muted">- filtered by the case window ('+rEsc(w)+'); this is a subset, not the total</span>'):''; }
 function rWinPass(r){ return !((DFROM||DTO) && r.epoch && !inWin(r.epoch)); }
 function rSection(id,title,sub){ return '<h2 id="'+id+'">'+rEsc(title)+(sub?(' <span class="sub">'+sub+'</span>'):'')+'</h2>'; }
+/* v1.17.30: what THIS run could not read, in one list, printed at the top of both reports. An incomplete archive
+   index, a parser that failed or a discarded log changes what "absent" and "none found" mean, and until now
+   only the on-screen log and runinfo.json said so. Empty list = nothing to disclose. */
+function runGaps(){
+  var g=[], i;
+  if(TOC_PARTIAL) g.push("The archive index is INCOMPLETE ("+TOC_PARTIAL+"). A file reported absent may simply lie past the damage.");
+  if(TOC_BAD) g.push(nf(TOC_BAD)+" archive member(s) were refused because of an unsafe name and were not read.");
+  if(TOC_CLASH) g.push(nf(TOC_CLASH)+" archive member(s) share a Windows file name with another member - only one of each could be extracted.");
+  for(i=0;i<ANALYSIS_ERRS.length;i++) g.push("Analysis stage failed: "+ANALYSIS_ERRS[i]+" - its section is empty or partial, not clear.");
+  for(i=0;i<LOG_TRUNC.length;i++) g.push("Not read in full: "+LOG_TRUNC[i]);
+  if(IOC_SWEEPCAP) g.push("IOC sweep: "+IOC_SWEEPCAP);
+  if(CAPPED_ANSI) g.push(nf(CAPPED_ANSI)+" oversized file(s) had only their first bytes read.");
+  return g;
+}
+function runGapsHtml(){
+  var g=runGaps(), h="", i;
+  if(g.length){ h='<div style="border:1px solid #b00020;background:#fdeceb;border-radius:4px;padding:8px 12px;margin:10px 0"><b>This analysis is INCOMPLETE</b> - read the findings below with these gaps in mind:<ul style="margin:6px 0 0;padding-left:18px">';
+    for(i=0;i<g.length;i++) h+='<li>'+rEsc(g[i])+'</li>'; h+='</ul></div>'; }
+  if(MODE==="tree") h+='<p class="muted">Source was an already-extracted folder. Its completeness cannot be verified: a folder unpacked from a damaged archive looks the same as a whole one.</p>';
+  if(!DEEPROT) h+='<p class="muted">Rotated logs were not all read (Incl. Rotated Logs was off), so older activity may be in the bundle but not in this report.</p>';
+  return h;
+}
 function buildReportHtml(){
   var d=new Date(); function p(x){return x<10?("0"+x):x;}
   var gen=d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+" "+p(d.getHours())+":"+p(d.getMinutes());
@@ -7064,6 +7228,7 @@ function buildReportHtml(){
   h.push('<div class="muted">Host <b>'+rEsc(NODE.host||"?")+'</b> &middot; '+rEsc(NODE.type||"")+' &middot; generated '+gen+' &middot; tool v'+APP_VERSION
     +' &middot; source '+(MODE==="toc"?("archive index ("+nf(TOC.length)+" entries)"):"extracted tree")
     +(win?(' &middot; '+rEsc(win)):'')+'</div>');
+  h.push(runGapsHtml());
 
   /* Navigation pane. Built from the sections that actually have something to say, so the reader is never
      sent to an empty anchor. The third element is a FINDINGS count: the rail doubles as the "where do I
@@ -7411,10 +7576,11 @@ function buildReportHtml(){
   if(win) h.push('<tr><td class="k">Case window</td><td class="mono">'+rEsc(win)+'</td></tr>');
   h.push('<tr><td class="k">Per-log read cap</td><td class="mono">'+fmtSize(LOGCAP)+'</td></tr>');
   h.push('</table>');
-  if(LOG_TRUNC.length){ h.push('<p class="warn">'+LOG_TRUNC.length+' log(s) exceeded the read cap and were read only from the START of the file, so the NEWEST entries in them are absent from this report:</p><div class="pre">');
+  if(LOG_TRUNC.length){ h.push('<p class="warn">'+LOG_TRUNC.length+' log(s) or list(s) were not read or kept in full. Each line says what is missing:</p><div class="pre">');
     for(i=0;i<LOG_TRUNC.length;i++) h.push(rEsc(LOG_TRUNC[i]));
     h.push('</div>'); }
-  else h.push('<p class="muted">No log hit the read cap; every parsed log was read in full.</p>');
+  else if(TOC_PARTIAL || ANALYSIS_ERRS.length) h.push('<p class="warn">No log hit the read cap, but this analysis is incomplete - see the box at the top of the report.</p>');
+  else h.push('<p class="muted">No log that was parsed hit the read cap.</p>');
 
   h.push('<p class="muted" style="margin-top:24px;border-top:1px solid #ccd2da;padding-top:8px">Generated by vSphere Support Bundle Analyzer v'+APP_VERSION+'. The CVE and security-posture sections are advisory; the CVE fix builds are local data (cve.json) that nothing auto-verifies - confirm each build against its VMSA by hand. All times UTC.</p>');
   /* Scroll-spy for the nav pane: marks the section you are reading, and keeps that link in view inside
@@ -7464,7 +7630,7 @@ function buildSpecHtml(){
   if(VMS.length){ var vr=0,vc=0,vm=0; for(i=0;i<VMS.length;i++){ if(VMS[i].running) vr++; vc+=VMS[i].vcpu; vm+=VMS[i].memMB; }
     h.push('<h2>Hosted VMs ('+VMS.length+', '+vr+' running, '+nf(vc)+' vCPU, '+rEsc(fmtMB(vm))+' vRAM)</h2>');
     h.push('<table><tr><th>VM</th><th>Guest OS</th><th>vCPU</th><th>vRAM</th><th>vDisks (vmdk)</th><th>Storage</th><th>VM Path (folder with the .vmx / .vmdk)</th><th>Status</th></tr>');
-    for(i=0;i<VMS.length;i++){ var v=VMS[i]; h.push('<tr><td><b>'+rEsc(v.name)+'</b></td><td>'+rEsc(v.os)+'</td><td>'+v.vcpu+'</td><td>'+rEsc(fmtMB(v.memMB))+'</td><td class="mono">'+v.ndisk+(v.disks.length?(' - '+rEsc(v.disks.join(", "))):'')+(v.diskDetail&&v.diskDetail.length?('<br><span class="muted" style="font-size:10px">'+rEsc(v.diskDetail[0].sum)+(v.diskDetail.length>1?(" (+"+(v.diskDetail.length-1)+" more)"):"")+'</span>'):'')+'</td><td>'+(v.vsan?"vSAN":rEsc(v.ds))+'</td><td'+(v.enc?' class="hit"':(v.running?'':' class="muted"'))+'>'+(v.enc?("POSSIBLY ENCRYPTED - "+rEsc(v.enc)):(v.running?"running":(v.status||"registered")))+'</td></tr>'); }
+    for(i=0;i<VMS.length;i++){ var v=VMS[i]; h.push('<tr><td><b>'+rEsc(v.name)+'</b></td><td>'+rEsc(v.os)+'</td><td>'+v.vcpu+'</td><td>'+rEsc(fmtMB(v.memMB))+'</td><td class="mono">'+v.ndisk+(v.disks.length?(' - '+rEsc(v.disks.join(", "))):'')+(v.diskDetail&&v.diskDetail.length?('<br><span class="muted" style="font-size:10px">'+rEsc(v.diskDetail[0].sum)+(v.diskDetail.length>1?(" (+"+(v.diskDetail.length-1)+" more)"):"")+'</span>'):'')+'</td><td>'+(v.vsan?"vSAN":rEsc(v.ds))+'</td><td class="mono">'+(vmFolderPath(v)?rEsc(vmFolderPath(v)):'<span class="muted">not captured</span>')+'</td><td'+(v.enc?' class="hit"':(v.running?'':' class="muted"'))+'>'+(v.enc?("POSSIBLY ENCRYPTED - "+rEsc(v.enc)):(v.running?"running":(v.status||"registered")))+'</td></tr>'); }
     h.push('</table>'); }
   h.push('<p class="muted" style="margin-top:20px;border-top:1px solid #ccd2da;padding-top:8px">Generated by vSphere Support Bundle Analyzer v'+APP_VERSION+'.</p></body></html>');
   return h.join("\n");
@@ -7502,7 +7668,7 @@ function buildSecurityHtml(){
   var h=['<!doctype html><html><head><meta charset="utf-8"><title>Security Report - '+rEsc(NODE.host||"")+'</title>',
     '<style>:root{color-scheme:light}body{font-family:Segoe UI,Arial,sans-serif;margin:24px;background:#fff;color:#1b2330;font-size:13px}h1{font-size:20px;margin:0 0 2px}h2{font-size:15px;border-bottom:2px solid #1f6feb;padding-bottom:3px;margin:20px 0 8px;color:#0b2a5b}h3{font-size:13px;margin:12px 0 4px;color:#0b2a5b}table{border-collapse:collapse;width:100%;margin:6px 0;font-size:12px}th,td{border:1px solid #ccd2da;padding:4px 7px;text-align:left;vertical-align:top}th{background:#eef2f7}.k{color:#5a6675;width:210px}.muted{color:#6a7686}.mono{font-family:Consolas,monospace}.hit{color:#b00020;font-weight:700}.warn{color:#9a6700;font-weight:700}.vfy{color:#c2410c;font-weight:700}.clear{color:#1a7f37}.na{color:#8b949e}.box{border:1px solid #ccd2da;border-radius:8px;padding:10px 14px;margin:8px 0;background:#f7f9fc}.score{font-size:22px;font-weight:700}.pill{display:inline-block;border-radius:12px;padding:1px 9px;font-size:11px;font-weight:700;margin-right:6px}.pf{background:#fde8e8;color:#b00020}.pw{background:#fdf4e3;color:#9a6700}.pp{background:#e6f4ea;color:#1a7f37}</style></head><body>',
     '<h1>vSphere Security Report - '+rEsc(NODE.host||"?")+'</h1>',
-    '<div class="muted">'+rEsc(NODE.type||"")+' &middot; '+rEsc((NODE.product||"")+" "+(NODE.version||"")+" build "+(NODE.build||""))+(NODE.serial?(' &middot; serial '+rEsc(NODE.serial)):'')+' &middot; captured '+rEsc(NODE.captured||"?")+' &middot; report generated '+gen+' &middot; tool v'+APP_VERSION+'</div>'];
+    '<div class="muted">'+rEsc(NODE.type||"")+' &middot; '+rEsc((NODE.product||"")+" "+(NODE.version||"")+" build "+(NODE.build||""))+(NODE.serial?(' &middot; serial '+rEsc(NODE.serial)):'')+' &middot; captured '+rEsc(NODE.captured||"?")+' &middot; report generated '+gen+' &middot; tool v'+APP_VERSION+'</div>', runGapsHtml()];
   // executive summary
   var fails=[], warns=[]; for(i=0;i<SECPOST.length;i++){ if(SECPOST[i].status==="fail") fails.push(SECPOST[i]); else if(SECPOST[i].status==="warn") warns.push(SECPOST[i]); }
   var cexp=0,crev=0; for(i=0;i<CVES.length;i++){ if(CVES[i].verdict==="exposed") cexp++; else if(CVES[i].verdict==="review"||CVES[i].verdict==="verify") crev++; }
@@ -7658,7 +7824,7 @@ function loadSnapshot(outdir, sig){
     if(o.snap.parserFailures && o.snap.parserFailures.length){ SNAP_WHY="the saved analysis had "+o.snap.parserFailures.length+" failed stage(s) ("+o.snap.parserFailures.join(", ")+") - re-running so they get another attempt"; return null; }
     var snap=o.snap; snap.reused=true; return snap;
   }catch(e){ SNAP_WHY="the saved analysis could not be read ("+(e.message||e)+")"; return null; } }
-function fleetBase(){ var b=htaFolder(); if(!b){ try{ b=new ActiveXObject("Scripting.FileSystemObject").GetSpecialFolder(2)+""; }catch(e){ return ""; } } return b+"\\_Processed\\_fleet"; }
+function fleetBase(){ var b=htaFolder(); if(!b){ try{ b=fsObj().GetSpecialFolder(2)+""; }catch(e){ return ""; } } return b+"\\_Processed\\_fleet"; }
 var SKIP_DIRS={"#_processed":1,"#_extracted":1,"#_view":1,"#tools":1,"#_fleet":1,"#_nodecfg":1};   // "#"-prefixed: keys are folder names off disk
 /* reparse point (junction / symlink) - descending into these is how a fleet walk on a fresh VM loops
    or faults: profile / ProgramData junctions self-reference or deny access. FILE_ATTRIBUTE_REPARSE_POINT
@@ -7666,7 +7832,7 @@ var SKIP_DIRS={"#_processed":1,"#_extracted":1,"#_view":1,"#tools":1,"#_fleet":1
 function isReparsePoint(fo){ try{ return (fo.Attributes & 1024)!==0; }catch(e){ return false; } }
 var DISCOVER_MAX=60000;   // hard cap on folders visited - a runaway tree can't hang / exhaust the app
 function discoverBundles(root){
-  var cands=[], seen={}, visited={n:0, capped:false}, fso=new ActiveXObject("Scripting.FileSystemObject");
+  var cands=[], seen={}, visited={n:0, capped:false}, fso=fsObj();
   function push(p){ var k=lc(p); if(!seen[k]){ seen[k]=1; cands.push(p); } }
   function walk(dir, depth){
     if(depth>6) return; if(SKIP_DIRS["#"+lc(baseName(dir))]) return;
@@ -7682,7 +7848,12 @@ function discoverBundles(root){
          than from the archive beside it needed a dig through runinfo. It also matters when the two
          disagree: an extracted tree can be complete while the archive next to it is truncated (or
          the reverse), and the operator should know which one the findings came from. */
-      if(fso.FolderExists(dir+"\\"+noExt)){
+      /* v1.17.30: only when that folder really holds the bundle. An empty or unrelated folder of the same name
+         used to make the archive - the only copy of that host - drop out of the fleet. */
+      var sib=dir+"\\"+noExt;
+      if(fso.FolderExists(sib) && !findTreeRoot(sib) && !findInnerArchive(sib))
+        appendLog("Fleet: the folder '"+noExt+"' beside '"+fn+"' does not contain a bundle - using the archive.");
+      else if(fso.FolderExists(sib)){
         appendLog("Fleet: using the extracted folder '"+noExt+"' and SKIPPING the archive '"+fn+"' beside it (same name). Findings for this host come from the folder; if the two could differ, delete or move whichever is not the evidence.");
         continue; }
       push(f.Path+""); } }catch(e1){}
@@ -7718,7 +7889,7 @@ function resolveBundleDesc(path){
 function readTocSync(archive){
   trace("  readTocSync: tryTocCache");
   var cached=tryTocCache(archive); if(cached){ parseTocTsv(cached); trace("  readTocSync: cache hit, "+TOC.length+" members"); return TOC.length>0; }
-  var fso=new ActiveXObject("Scripting.FileSystemObject"), tmp=fso.GetSpecialFolder(2)+"", raw=tmp+"\\vsbtoc_"+uid()+".txt";
+  var fso=fsObj(), tmp=fso.GetSpecialFolder(2)+"", raw=tmp+"\\vsbtoc_"+uid()+".txt";
   trace("  readTocSync: tar -tvf "+fmtSize(fileSize(archive))+" (blocking)");
   var r=runBat(['"'+batEsc(TAR)+'" -tvf "'+batEsc(archive)+'" > "'+batEsc(raw)+'" 2>"__LOG__"'], false);
   trace("  readTocSync: tar returned rc="+r.rc+", listing "+fmtSize(fileSize(raw)));
@@ -7753,7 +7924,8 @@ function releaseResultDom(){
   try{ showEl("detailCard",false); }catch(e2){}
   gcNow();
 }
-function resetHostGlobals(){ TOC=[]; TOCMAP={}; TOCDIR=null; TOCSORT=null; PREFIX=""; TOC_PARTIAL=""; TREESIG_CACHE=null; TREESIG_CACHE_KEY=""; CAPPED_ANSI=0; CAPPED_ANSI_FILES=[]; VIEW_BYTES=0; VIEW_QUOTA_HIT=false; BTYPE=""; NODE={}; INVENTORY=[]; LOGON=[]; SESSIONS=[]; BF=null; RANSOM=null; MAINT=[]; MAINT_TOTAL=0; VMEV=[]; VMEV_SRC=""; VMEV_TOTAL=0; VPXD_HUMANS=[]; VM_MOREF_NAME={}; ACTIONS=[]; TIMELINE=[]; IOCHITS=[]; IOC_SWEEPCAP=""; INDIC=[]; CVES=[]; PERSIST=[]; SPEC=[]; VMS=[]; VCSA_VM_META=null; SECPOST=[]; VIBS=[]; VIBS_NOTABLE=[]; VOBD_STATS=null; ESXUP_EVENTS=[]; NETINFO=null; LOG_TRUNC=[]; VPXD_LINES=null; VPXD_SRCNOTE=""; USERSV=[]; PAM_FINDS=null; ANALYSIS_ERRS=[]; logCacheClear(); }
+function resetHostGlobals(){ VM_OS=""; ACT_ACTOR=""; ACT_KIND=""; TIME_KIND=""; USER_SEL="";   // v1.17.30: a dropdown filter picked for one bundle hid everything in the next
+  TOC=[]; TOCMAP={}; TOCDIR=null; TOCSORT=null; PREFIX=""; TOC_PARTIAL=""; TREESIG_CACHE=null; TREESIG_CACHE_KEY=""; CAPPED_ANSI=0; CAPPED_ANSI_FILES=[]; VIEW_BYTES=0; VIEW_QUOTA_HIT=false; BTYPE=""; NODE={}; INVENTORY=[]; LOGON=[]; SESSIONS=[]; BF=null; RANSOM=null; MAINT=[]; MAINT_TOTAL=0; VMEV=[]; VMEV_SRC=""; VMEV_TOTAL=0; VPXD_HUMANS=[]; VM_MOREF_NAME={}; ACTIONS=[]; TIMELINE=[]; IOCHITS=[]; IOC_SWEEPCAP=""; INDIC=[]; CVES=[]; PERSIST=[]; SPEC=[]; VMS=[]; VCSA_VM_META=null; SECPOST=[]; VIBS=[]; VIBS_NOTABLE=[]; VOBD_STATS=null; ESXUP_EVENTS=[]; NETINFO=null; LOG_TRUNC=[]; VPXD_LINES=null; VPXD_SRCNOTE=""; USERSV=[]; PAM_FINDS=null; ANALYSIS_ERRS=[]; logCacheClear(); }
 function processHostSync(path){
   var tp="h"+FLEET_I+" "+baseName(path);
   touchOutputLock();                     // heartbeat: a long fleet run must not look abandoned
@@ -7799,7 +7971,7 @@ function processHostSync(path){
   /* fleet runs the whole per-host analysis synchronously, so force a GC after each stage - without
      it, transient parse garbage accumulates across the block and OOMs a constrained mshta (v1.17.3). */
   function fstep(name, fn){ trace(tp+" | stage "+name); safeStep(name, fn); gcNow(); }
-  fstep("maint", parseMaint); fstep("logons", parseLogons); fstep("bruteforce", bfApply); fstep("actions", parseActions); fstep("timeline", buildTimeline); fstep("ioc", sweepIocs);
+  fstep("decompress", warmViews); fstep("maint", parseMaint); fstep("logons", parseLogons); fstep("bruteforce", bfApply); fstep("actions", parseActions); fstep("timeline", buildTimeline); fstep("ioc", sweepIocs);
   fstep("ransom", ransomScan);   // must precede indicators: srcState() asks it whether a missing log was encrypted
   fstep("indicators", buildIndicators); fstep("cves", buildCves); fstep("persistence", buildPersistence); fstep("network", parseNetwork);
   fstep("sessions", finalizeSessions); fstep("users", parseUsersV); fstep("persist-accounts", buildPersistAccounts);
@@ -7845,13 +8017,20 @@ function extractCluster(){
    opIDs propagate vCenter->host, so a shared opID ties a vCenter task to the executing host. */
 var OP_NOISE=/PollQuickStats|HB-host|getChanges|fetchQuickStats|createContainerView|retrieveContent|queryBatch|ViewManager|View\.destroy|hasUserPrivilege|hasPrivilege|waitForChanges|sessionIsActive|queryView|CatalogSyncManager|Heartbeat|queryDateTime|currentTime|SearchIndex|queryConfigOption|queryAvailablePerfMetric/i;
 function collectOpTasks(){
+  /* v1.17.30: read newest-first, so the 1,500 cap drops the oldest operations rather than the incident; and the
+     METHOD is recorded - the field straight after BEGIN's id is usually the entity (vm-42), so the chain
+     listed object ids under "Task". */
   var out={}, lines, cnt=0;
   if(BTYPE==="esxi"){ var rel=resolveLog(["var/run/log/vpxa.log","scratch/log/vpxa.log","var/log/vpxa.log"]); if(!rel) return out; lines=logLines(rel); }
   else { lines=vpxdLines(); }
   if(!lines.length) return out;
-  for(var i=0;i<lines.length && cnt<1500;i++){ var m=lines[i].match(/^(\S+Z).*opID=([^\]\s]+)\].*\[VpxLRO\] -- BEGIN \S+(?:\s+--\s+session\[[^\]]*\]\S*)?\s+--\s+(\S+)\s+--/);
-    if(!m) continue; var op=m[2], method=m[3]; if(OP_NOISE.test(method)||OP_NOISE.test(op)) continue;
-    if(!out[op]){ out[op]={method:method, ts:m[1]}; cnt++; } }
+  for(var i=lines.length-1;i>=0 && cnt<1500;i--){ if(lines[i].indexOf("[VpxLRO] -- BEGIN")<0) continue;
+    var m=lines[i].match(/^(\S+Z).*opID=([^\]\s]+)\].*\[VpxLRO\] -- BEGIN \S+(?:\s+--\s+session\[[^\]]*\]\S*)?\s+--\s+(\S+)\s+--(?:\s+(\S+)\s+--)?/);
+    if(!m) continue; var op=m[2], ent="", method=m[3];
+    if(method.indexOf(".")<0 && m[4] && m[4].indexOf(".")>0){ ent=method; method=m[4]; }
+    if(OP_NOISE.test(method)||OP_NOISE.test(op)) continue;
+    var ok=out.hasOwnProperty(op); if(!ok) cnt++;
+    out[op]={method:method+(ent?(" ("+ent+")"):""), ts:m[1]}; }   // walking back in time: the operation's FIRST line wins, as before
   return out;
 }
 function indicNames(){ var o=[]; for(var i=0;i<INDIC.length;i++) if(INDIC[i].status==="hit") o.push(INDIC[i].name); return o; }
@@ -7937,10 +8116,10 @@ function snapshotHost(host, path){
 /* highlight Analyze vs Triage-fleet based on what the Bundle field points at:
    a single archive / single-bundle folder -> Analyze blue; a folder holding 2+ bundles -> Fleet blue. */
 function folderHasBundle(dir){ if(looksLikeRoot(dir)) return true;
-  try{ var fso=new ActiveXObject("Scripting.FileSystemObject"), e=new Enumerator(fso.GetFolder(dir).Files); for(;!e.atEnd();e.moveNext()){ if(/\.(tar\.gz|tgz|tar|zip)$/i.test(e.item().Name+"")) return true; } }catch(x){} return false; }
+  try{ var fso=fsObj(), e=new Enumerator(fso.GetFolder(dir).Files); for(;!e.atEnd();e.moveNext()){ if(/\.(tar\.gz|tgz|tar|zip)$/i.test(e.item().Name+"")) return true; } }catch(x){} return false; }
 function countBundlesShallow(dir){
   if(looksLikeRoot(dir)) return 1;
-  var fso=new ActiveXObject("Scripting.FileSystemObject"), n=0;
+  var fso=fsObj(), n=0;
   try{ var e=new Enumerator(fso.GetFolder(dir).Files); for(;!e.atEnd();e.moveNext()){ var fn=e.item().Name+""; if(!/\.(tar\.gz|tgz|tar|zip)$/i.test(fn)) continue;
     if(fso.FolderExists(dir+"\\"+fn.replace(/\.(tar\.gz|tgz|tar|zip)$/i,""))) continue; n++; } }catch(e1){}
   try{ var s=new Enumerator(fso.GetFolder(dir).SubFolders); for(;!s.atEnd();s.moveNext()){ var sp=s.item().Path+""; if(SKIP_DIRS[lc(baseName(sp))]) continue; if(folderHasBundle(sp)) n++; } }catch(e2){}
@@ -8973,7 +9152,10 @@ function anCopy(){ var all=(window.__anRows||[]), rows=all.slice(0,500); if(!row
     else if(TAB==="logon") out.push(r.score+" | "+r.when+" | "+r.result+" | "+r.user+" from "+(r.ip||"local")+(r.tags.length?(" | "+r.tags.join(",")):""));
     else if(TAB==="act") out.push(r.score+" | "+r.when+" | "+r.actor+" | "+r.cmd+(r.tags.length?(" | "+r.tags.join(",")):""));
     else if(TAB==="time") out.push(r.score+" | "+r.when+" | "+r.kind+" | "+r.detail);
-    else if(TAB==="ioc") out.push(r.file+":"+r.line+" | "+r.ioc+" | "+r.excerpt); }
+    else if(TAB==="ioc") out.push(r.file+":"+r.line+" | "+r.ioc+" | "+r.excerpt);
+    else if(TAB==="users") out.push(r.score+" | "+r.user+" | "+r.srcList+" | logons "+r.ok+" ok / "+r.fail+" failed | "+r.acts+" action(s) | last seen "+(r.when||"-")+(r.tags.length?(" | "+r.tags.join(",")):""));
+    else if(TAB==="persist") out.push(String(r.verdict).toUpperCase()+" | "+r.cat+" | "+r.name+" | "+r.detail+(r.rel?(" | "+r.rel):"")); }
+  if(!out.length){ setStatus("Nothing to copy from this tab.","err"); return; }   // v1.17.30: never overwrite the clipboard with nothing
   try{ window.clipboardData.setData("Text", out.join("\r\n"));
     setStatus("Copied "+out.length+" lines."+(all.length>rows.length?(" NOTE: that is the first 500 of "+nf(all.length)+" filtered rows (clipboard cap) - Export view -> CSV writes the full set."):""),"ok");
   }catch(e){ setStatus("Copy failed: "+e.message,"err"); }
@@ -8981,7 +9163,7 @@ function anCopy(){ var all=(window.__anRows||[]), rows=all.slice(0,500); if(!row
 
 /* ---------- open file / folder (extract-on-demand + gz/zst decompress) ---------- */
 function openInExplorer(path){
-  try{ var fso=new ActiveXObject("Scripting.FileSystemObject");
+  try{ var fso=fsObj();
     if(fso.FileExists(path)) new ActiveXObject("WScript.Shell").Run('explorer.exe /select,"'+path+'"',1,false);
     else if(fso.FolderExists(path)) new ActiveXObject("WScript.Shell").Run('explorer.exe "'+path+'"',1,false);
     else setStatus("Path no longer exists: "+path,"err");
@@ -9013,11 +9195,9 @@ function ensureExtractedDir(pre){
   runBat(['"'+batEsc(TAR)+'" -xf "'+batEsc(ARCHIVE)+'" -C "'+batEsc(EXDIR)+'" "'+batEsc(tarPat(PREFIX+"/"+pre))+'/*" > "__LOG__" 2>&1'], true);
   return folderExists(dst)?dst:"";
 }
-/* returns a viewable path: decompresses .gz / .zst to a sibling in _view */
-function viewablePath(src){
-  var low=lc(src);
-  if(!/\.(gz|zst)$/.test(low)) return src;
-  var viewDir=LASTOUTDIR+"\\_view"; ensureDir(viewDir);
+/* where the decompressed copy of `src` lives */
+function viewTarget(src){
+  var low=lc(src), viewDir=LASTOUTDIR+"\\_view";
   /* MIRROR the source's path under _view instead of flattening to the basename - two same-named
      members from different directories (audit.log.1, vpxd-NNNN.log.gz rotations under different
      trees) used to collide on one cached file, and whichever decompressed first answered for both. */
@@ -9025,7 +9205,13 @@ function viewablePath(src){
   if(EXDIR && low.indexOf(base+"\\")===0) sub=src.substring(EXDIR.length+1);
   else if(ROOT && low.indexOf(rootl)===0) sub=src.substring(ROOT.length+1);
   var outName=(sub||baseName(src)).replace(/\.(gz|zst)$/i,""); if(!/\.\w+$/.test(outName)) outName+=".log";
-  var dst=viewDir+"\\"+outName; ensureDir(parentDir(dst));
+  return viewDir+"\\"+outName;
+}
+/* returns a viewable path: decompresses .gz / .zst to a sibling in _view */
+function viewablePath(src){
+  var low=lc(src);
+  if(!/\.(gz|zst)$/.test(low)) return src;
+  var dst=viewTarget(src); ensureDir(parentDir(dst));
   if(fileExists(dst)) return dst;
   /* v1.17.21 (P3): decompression had no output cap, no ratio limit and no per-run quota - a bundle
      could expand to whatever the disk allowed. Legitimate captures already reach a few hundred MB
@@ -9038,14 +9224,13 @@ function viewablePath(src){
     if(!VIEW_QUOTA_HIT){ VIEW_QUOTA_HIT=true; LOG_TRUNC.push(qn); setStatus("Decompression quota reached - some logs were not expanded. Findings are incomplete; see the log.","err"); }
     appendLog("  "+qn); return "";
   }
-  var srcSz=0; try{ srcSz=fileSize(src); }catch(eS){}
   /* v1.17.27 (R4): decompress into a unique temporary sibling and promote it only when the decompressor
      exits 0. Both branches used to discard runBat's result and treat "a file exists" as success, so a
      damaged stream or a disk error left a truncated log in _view that every later call served as the
      whole file - silently and permanently. A failed output is deleted and disclosed in LOG_TRUNC. */
   var tmp=dst+".part-"+uid(), r=null;
   if(/\.gz$/.test(low)){
-    var srcq=src.replace(/'/g,"''"), dstq=tmp.replace(/'/g,"''");
+    var srcq=psq(src), dstq=psq(tmp);
     /* v1.17.28 (F6): .NET's GZipStream verifies the CRC of a stream that ENDS properly, but a stream cut
        off mid-way simply returns at EOF with exit 0 - the reviewer cached 106,214 of 211,882 bytes that way.
        A gzip member ends with an 8-byte trailer whose last four bytes are the uncompressed length mod 2^32,
@@ -9053,7 +9238,7 @@ function viewablePath(src){
        or the file has further members this runtime does not read. Either way the output is not the log.
        The comparison uses -band, never the modulo operator: this string lands in a .bat, where % is magic. */
     var cmd="try{$i=[IO.File]::OpenRead('"+srcq+"');if($i.Length -lt 18){throw 'too short to be a gzip file'};[void]$i.Seek(-4,[IO.SeekOrigin]::End);$b=New-Object byte[] 4;[void]$i.Read($b,0,4);$isize=[int64][BitConverter]::ToUInt32($b,0);$i.Position=0;$g=New-Object System.IO.Compression.GZipStream($i,[System.IO.Compression.CompressionMode]::Decompress);$o=[IO.File]::Create('"+dstq+"');$g.CopyTo($o);$out=[int64]$o.Length;$o.Dispose();$g.Dispose();$i.Dispose();if(($out -band 4294967295) -ne $isize){Write-Output ('GZIP INCOMPLETE: the gzip trailer records '+$isize+' uncompressed bytes (low 32 bits) but '+$out+' were produced - the stream is truncated, or carries further members that were not read');exit 2};exit 0}catch{Write-Output ('GZIP FAILED: '+$_);exit 1}";
-    r=runBat(['powershell -NoProfile -ExecutionPolicy Bypass -Command "'+cmd.replace(/"/g,'\\"')+'" > "__LOG__" 2>&1', 'exit /b %errorlevel%'], false);
+    r=runBat(['powershell -NoProfile -ExecutionPolicy Bypass -Command "'+cmd.replace(/"/g,'\\"').replace(/%/g,"%%")+'" > "__LOG__" 2>&1', 'exit /b %errorlevel%'], false);
   } else { // .zst
     if(!ensureZstd()) return "";
     r=runBat(['"'+batEsc(ZSTD)+'" -d -f "'+batEsc(src)+'" -o "'+batEsc(tmp)+'" > "__LOG__" 2>&1', 'exit /b %errorlevel%'], false);
@@ -9065,6 +9250,11 @@ function viewablePath(src){
     appendLog("  "+fnote); if(!logWasCapped(baseName(src))) LOG_TRUNC.push(fnote);
     deleteFileIfExists(tmp); return "";
   }
+  return acceptView(src, tmp, dst);
+}
+/* the size / ratio checks and the promotion into _view - one copy, for the single and the batched path */
+function acceptView(src, tmp, dst){
+  var srcSz=0; try{ srcSz=fileSize(src); }catch(eS){}
   var outSz=0; try{ outSz=fileSize(tmp); }catch(eO){}
   /* a single member that expands beyond the whole-run budget, or at an implausible ratio, is treated
      as hostile: removed, disclosed, and the run continues without it rather than filling the disk */
@@ -9084,6 +9274,50 @@ function viewablePath(src){
   VIEW_BYTES+=outSz;
   return dst;
 }
+/* v1.17.30: every .gz the analysis is about to read, decompressed by ONE PowerShell process per 40 files instead
+   of one per file - starting PowerShell costs far more than inflating a typical rotation. Purely a warm-up of
+   the _view cache: the same trailer check and the same size limits apply, and any file this pass does not
+   deliver is simply left to viewablePath(), which retries it alone and discloses the reason. */
+function warmViewCache(){
+  var rels=analysisRels(), todo=[], seen={}, i, k;
+  for(i=0;i<rels.length;i++){ if(!/\.gz$/i.test(rels[i]||"") || seen["#"+lc(rels[i])]) continue; seen["#"+lc(rels[i])]=1;
+    var src=(MODE==="tree")?(ROOT+"\\"+winRel(rels[i])):extractedPath(rels[i]); if(!fileExists(src)) continue;
+    var dst=viewTarget(src); if(fileExists(dst)) continue;
+    todo.push({src:src, dst:dst, tmp:dst+".part-"+uid()+"_"+i}); }
+  if(todo.length<2) return 0;
+  var done=0, tmpd=fsObj().GetSpecialFolder(2)+"";
+  for(i=0;i<todo.length;i+=40){
+    touchOutputLock(); if(LOCK_LOST || VIEW_BYTES>VIEW_BUDGET) break;
+    var part=todo.slice(i,i+40), L=["$left=[int64]"+Math.max(0,VIEW_BUDGET-VIEW_BYTES), "$max=[int64]"+VIEW_MEMBER_MAX,
+      "function U($n,$s,$t){",
+      " if($script:left -lt 0){ return }",
+      " $i=$null;$g=$null;$o=$null;$ok=$false",
+      " try{",
+      "  $i=[IO.File]::OpenRead($s); if($i.Length -lt 18){ throw 'short' }",
+      "  [void]$i.Seek(-4,[IO.SeekOrigin]::End); $b=New-Object byte[] 4; [void]$i.Read($b,0,4); $z=[int64][BitConverter]::ToUInt32($b,0); $i.Position=0",
+      "  $g=New-Object System.IO.Compression.GZipStream($i,[System.IO.Compression.CompressionMode]::Decompress); $o=[IO.File]::Create($t)",
+      "  $buf=New-Object byte[] 1048576; $sum=[int64]0",
+      "  while(($c=$g.Read($buf,0,$buf.Length)) -gt 0){ $sum+=$c; if($sum -gt $script:max){ throw 'too large' }; $o.Write($buf,0,$c) }",
+      "  $ok=(($sum -band 4294967295) -eq $z); if($ok){ $script:left-=$sum }",
+      " }catch{ $ok=$false }",
+      " finally{ if($o){$o.Dispose()}; if($g){$g.Dispose()}; if($i){$i.Dispose()} }",
+      " if($ok){ Write-Output ('GZOK:'+$n+':') } else { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }",
+      "}"];
+    for(k=0;k<part.length;k++){ ensureDir(parentDir(part[k].dst)); L.push("U "+k+" '"+psq(part[k].src)+"' '"+psq(part[k].tmp)+"'"); }
+    var ps1=tmpd+"\\vsbgz_"+uid()+".ps1", out="";
+    try{ writeUtf8(ps1, L.join("\r\n")+"\r\n");
+      out=String(runBat(['powershell -NoProfile -ExecutionPolicy Bypass -File "'+batEsc(ps1)+'" > "__LOG__" 2>&1'], false).log||"");
+    }catch(eB){ trace("  warmViewCache: "+(eB&&eB.message?eB.message:eB)); }
+    deleteFileIfExists(ps1);
+    for(k=0;k<part.length;k++){
+      if(out.indexOf("GZOK:"+k+":")>=0 && fileExists(part[k].tmp)){ if(acceptView(part[k].src, part[k].tmp, part[k].dst)) done++; }
+      else deleteFileIfExists(part[k].tmp); }
+  }
+  if(done) appendLog("  decompressed "+nf(done)+" of "+nf(todo.length)+" .gz log(s) in batches");
+  return done;
+}
+/* never an analysis failure: whatever goes wrong here, the per-file path still runs */
+function warmViews(){ try{ warmViewCache(); }catch(e){ trace("  warmViews: "+(e&&e.message?e.message:e)); } }
 function onOpen(kind, rel, isDir){
   try{
     if(isDir){ var d=ensureExtractedDir(rel); if(d){ openInExplorer(d); setStatus("Opened "+rel,"ok"); } else setStatus("Could not extract "+rel,"err"); return; }
@@ -9132,7 +9366,7 @@ function colwFile(){ var d=htaFolder(); return d?(d+"\\"+SELF_HTA+".colw.txt"):"
 var COLW={}, DRAG=null;
 function saveColw(){ var p=colwFile(); if(!p) return; var out=[],k;
   for(k in COLW){ if(COLW.hasOwnProperty(k)&&COLW[k]&&COLW[k].length) out.push(k+"="+COLW[k].join(",")); }
-  try{ if(out.length) writeUtf8(p,out.join("\r\n")); else if(fileExists(p)) new ActiveXObject("Scripting.FileSystemObject").DeleteFile(p); }catch(e){} }
+  try{ if(out.length) writeUtf8(p,out.join("\r\n")); else if(fileExists(p)) fsObj().DeleteFile(p); }catch(e){} }
 function loadColw(){ var p=colwFile(); if(!p||!fileExists(p)) return;
   try{ var lines=readUtf8(p).split(/\r?\n/);
     for(var i=0;i<lines.length;i++){ var ln=trimStr(lines[i]); if(!ln) continue; var eq=ln.indexOf("="); if(eq<1) continue;
@@ -9201,8 +9435,8 @@ function doSelfUpdate(){
   var target=selfPath(); if(!target || !/\.hta$/i.test(target)){ setStatus("Can't locate this app's own file.","err"); return; }
   if(!confirm("Download "+SELF_HTA+" v"+SELF_LATEST+" and replace this file?\n\n"+target+"\n\nAfter it downloads, close and reopen the app.")) return;
   setStatus("Downloading v"+SELF_LATEST+"…","muted");
-  var fso=new ActiveXObject("Scripting.FileSystemObject"), tmp=fso.GetSpecialFolder(2)+"", ps1=tmp+"\\selfupd_"+uid()+".ps1";
-  var tq=String(target).replace(/'/g,"''"), uq=String(SELF_ASSET_URL).replace(/'/g,"''");
+  var fso=fsObj(), tmp=fso.GetSpecialFolder(2)+"", ps1=tmp+"\\selfupd_"+uid()+".ps1";
+  var tq=psq(target), uq=psq(SELF_ASSET_URL);
   var L=["$ErrorActionPreference='Stop'","[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12",
     "$u='"+uq+"'","$t='"+tq+"'","$tmp=Join-Path $env:TEMP ('selfupd_'+[guid]::NewGuid().ToString('N')+'.hta')",
     "Invoke-WebRequest -Uri $u -OutFile $tmp -Headers @{ 'User-Agent'='"+SELF_HTA+"' }",
@@ -9242,10 +9476,10 @@ function doSelfUpdate(){
 /* ---------- Instructions (download latest Field Manual from GitHub) ---------- */
 function openInstructions(){
   if(!NET_ON){ setStatus("Offline mode - the Field Manual is fetched from GitHub. Tick the 'online' checkbox, or open "+GITHUB+" in a browser.","err"); return; }
-  var fso=new ActiveXObject("Scripting.FileSystemObject"), tmp=fso.GetSpecialFolder(2)+"";
+  var fso=fsObj(), tmp=fso.GetSpecialFolder(2)+"";
   var out=tmp+"\\vSphere-SupportBundle-Analyzer-Manual.html", ps1=tmp+"\\manget_"+uid()+".ps1";
   var url="https://github.com/"+SELF_REPO+"/releases/latest/download/vSphere-SupportBundle-Analyzer-Manual.html";
-  var oq=out.replace(/'/g,"''"), uq=url.replace(/'/g,"''");
+  var oq=psq(out), uq=psq(url);
   var L=["$ErrorActionPreference='Stop'","[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12",
     "Invoke-WebRequest -Uri '"+uq+"' -OutFile '"+oq+"' -Headers @{ 'User-Agent'='"+SELF_HTA+"' }","Write-Output 'MAN_OK'"];
   setStatus("Fetching Field Manual…","muted");
@@ -9366,12 +9600,12 @@ function init(){
   $("corrBtn").onclick=showCorrelation;
   $("corrBack").onclick=showRoster;
   $("corrExport").onclick=corrTimelineExport;
-  $("vmq").onkeyup=function(){ renderVms(); };
+  $("vmq").onkeyup=function(){ if(vmTimer) window.clearTimeout(vmTimer); vmTimer=window.setTimeout(renderVms,150); };
   $("vmOs").onchange=function(){ VM_OS=this.value; renderVms(); };
   $("vmSimple").onclick=function(){ VM_SIMPLE=!!this.checked; renderVms(); };
   var evk=document.getElementsByClassName("vmEvK");
   for(var q=0;q<evk.length;q++){ evk[q].onclick=function(){ VMEV_F[this.value]=!!this.checked; renderVmEvents(); }; }
-  $("vmEvQ").onkeyup=function(){ renderVmEvents(); };
+  $("vmEvQ").onkeyup=function(){ if(vmEvTimer) window.clearTimeout(vmEvTimer); vmEvTimer=window.setTimeout(renderVmEvents,150); };
   $("vmEvExport").onclick=vmEvExport;
   $("vmsExport").onclick=vmsExport;
   $("specExport").onclick=specExport;
